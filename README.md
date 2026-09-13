@@ -8,6 +8,12 @@ Made by Mateusz Blumensztajn ([Sableworks](https://github.com/Sableworks)).
 
 **Repository:** [github.com/Sableworks/pocketbook-verse-pro-checkers](https://github.com/Sableworks/pocketbook-verse-pro-checkers)
 
+## Download
+
+**[Download the latest release](https://github.com/Sableworks/pocketbook-verse-pro-checkers/releases/latest)** — ZIP with `checkers.app`, ready for your PocketBook. No build tools required.
+
+(GitHub does not allow uploading bare `.app` files, so the binary ships inside a ZIP.)
+
 ## Features
 
 - Full 8×8 English checkers: mandatory jumps, multi-jumps, kings (no flying kings)
@@ -21,7 +27,7 @@ Made by Mateusz Blumensztajn ([Sableworks](https://github.com/Sableworks)).
 
 ## Install on device
 
-1. Build `checkers.app` (see below).
+1. Download the ZIP from the [latest release](https://github.com/Sableworks/pocketbook-verse-pro-checkers/releases/latest) and unzip it to get `checkers.app`.
 2. Connect the PocketBook via USB (PC Link / mass storage).
 3. Copy `checkers.app` to `applications/` on device storage (`/mnt/ext1/applications/`).
 4. **Disconnect USB** (with PC Link active, apps often cannot write saves).
@@ -47,7 +53,9 @@ A game is a draw after 40 quiet moves each, if the same position appears three t
 
 Multipliers: Easy ×1, Medium ×2, Hard ×3, Expert ×4.
 
-## Build from source
+## Build from source (optional)
+
+Only needed if you want to modify or rebuild the app. End users should use the [prebuilt release](https://github.com/Sableworks/pocketbook-verse-pro-checkers/releases/latest).
 
 The Docker image includes the PocketBook ARM toolchain for **Verse Pro Color (B300)**. On Apple Silicon, force `linux/amd64`.
 
