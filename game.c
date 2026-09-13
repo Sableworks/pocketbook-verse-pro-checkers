@@ -1,0 +1,415 @@
+#include "game.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static void keep_meta(Game *g, ScoreEntry scores[N_DIFF][N_SCORES], int score_n[N_DIFF],
+                      int w[N_DIFF], int l[N_DIFF], int d[N_DIFF]) {
+  memcpy(scores, g->scores, sizeof(g->scores));
+  memcpy(score_n, g->score_n, sizeof(g->score_n));
+  memcpy(w, g->stat_w, sizeof(g->stat_w));
+  memcpy(l, g->stat_l, sizeof(g->stat_l));
+  memcpy(d, g->stat_d, sizeof(g->stat_d));
+}
+
+static void restore_meta(Game *g, ScoreEntry scores[N_DIFF][N_SCORES], int score_n[N_DIFF],
+                         int w[N_DIFF], int l[N_DIFF], int d[N_DIFF]) {
+  memcpy(g->scores, scores, sizeof(g->scores));
+  memcpy(g->score_n, score_n, sizeof(g->score_n));
+  memcpy(g->stat_w, w, sizeof(g->stat_w));
+  memcpy(g->stat_l, l, sizeof(g->stat_l));
+  memcpy(g->stat_d, d, sizeof(g->stat_d));
+}
+
+void game_init(Game *g, int mode, int difficulty, int player_side, unsigned seed) {
+  ScoreEntry scores[N_DIFF][N_SCORES];
+  int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF];
+  if (!g) return;
+  keep_meta(g, scores, score_n, w, l, d);
+  memset(g, 0, sizeof(*g));
+  restore_meta(g, scores, score_n, w, l, d);
+
+  if (mode != MODE_HOTSEAT) mode = MODE_AI;
+  if (difficulty < 0 || difficulty >= N_DIFF) difficulty = DIFF_MEDIUM;
+  if (player_side != SIDE_BLACK) player_side = SIDE_RED;
+
+  g->mode = mode;
+  g->difficulty = difficulty;
+  g->player_side = player_side;
+  g->side = SIDE_RED;
+  g->status = ST_PLAYING;
+  g->rng = seed ? seed : (unsigned)time(0);
+  if (g->rng == 0) g->rng = 1;
+  board_setup(&g->board);
+  game_push_hist(g);
+}
+
+void game_push_hist(Game *g) {
+  if (!g) return;
+  if (g->hist_n >= HIST_MAX) {
+    memmove(&g->hist_board[0], &g->hist_board[1], sizeof(Board) * (HIST_MAX - 1));
+    memmove(&g->hist_side[0], &g->hist_side[1], sizeof(int) * (HIST_MAX - 1));
+    memmove(&g->hist_score[0], &g->hist_score[1], sizeof(long) * (HIST_MAX - 1));
+    g->hist_n = HIST_MAX - 1;
+  }
+  g->hist_board[g->hist_n] = g->board;
+  g->hist_side[g->hist_n] = g->side;
+  g->hist_score[g->hist_n] = g->score;
+  g->hist_n++;
+}
+
+int game_undo(Game *g, int vs_ai) {
+  int steps = vs_ai ? 2 : 1;
+  if (!g || g->status != ST_PLAYING) return 0;
+  if (g->hist_n <= steps) return 0;
+  g->hist_n -= steps;
+  g->board = g->hist_board[g->hist_n - 1];
+  g->side = g->hist_side[g->hist_n - 1];
+  g->score = g->hist_score[g->hist_n - 1];
+  g->undos_used++;
+  if (g->score >= 10) g->score -= 10;
+  else g->score = 0;
+  return 1;
+}
+
+int game_legal(const Game *g, Move *out, int max) {
+  if (!g) return 0;
+  return board_generate(&g->board, g->side, out, max);
+}
+
+static void check_end(Game *g) {
+  Move mv[MAX_MOVES];
+  int n, red, black;
+  if (g->status != ST_PLAYING) return;
+  red = board_count_side(&g->board, SIDE_RED, 0, 0);
+  black = board_count_side(&g->board, SIDE_BLACK, 0, 0);
+  if (red == 0) {
+    g->status = ST_WIN_BLACK;
+    return;
+  }
+  if (black == 0) {
+    g->status = ST_WIN_RED;
+    return;
+  }
+  n = board_generate(&g->board, g->side, mv, MAX_MOVES);
+  if (n == 0) {
+    g->status = (g->side == SIDE_RED) ? ST_WIN_BLACK : ST_WIN_RED;
+    return;
+  }
+  if (g->idle_plies >= IDLE_DRAW_PLIES) g->status = ST_DRAW;
+}
+
+long game_award_move(Game *g, const Move *m, int crowned, int mover) {
+  long pts = 0;
+  int mult;
+  if (!g || !m) return 0;
+  if (g->mode == MODE_AI && mover != g->player_side) return 0;
+  mult = (g->mode == MODE_AI) ? ai_score_mult(g->difficulty) : 1;
+  if (m->captures > 0) {
+    int i;
+    pts += 30L * m->captures;
+    if (m->captures > 1) pts += 15L * (m->captures - 1);
+    for (i = 0; i < m->captures; i++) {
+      if (piece_is_king(m->cap_kind[i])) pts += 30;
+    }
+  }
+  if (crowned) pts += 50;
+  pts *= mult;
+  g->score += pts;
+  return pts;
+}
+
+int game_play(Game *g, const Move *m) {
+  int crowned, mover;
+  if (!g || !m || g->status != ST_PLAYING) return 0;
+  mover = g->side;
+  crowned = board_apply(&g->board, m);
+
+  if (m->captures > 0) {
+    if (mover == SIDE_RED) g->captures_red += m->captures;
+    else g->captures_black += m->captures;
+    g->idle_plies = 0;
+  } else {
+    g->idle_plies++;
+  }
+  if (crowned) {
+    if (mover == SIDE_RED) g->crowns_red++;
+    else g->crowns_black++;
+    g->idle_plies = 0;
+  }
+
+  game_award_move(g, m, crowned, mover);
+  g->ply++;
+  g->side = 1 - g->side;
+  check_end(g);
+  if (g->status == ST_PLAYING) game_push_hist(g);
+  else game_finish_score(g);
+  return 1;
+}
+
+void game_finish_score(Game *g) {
+  int men = 0, kings = 0, won;
+  long bonus;
+  int mult;
+  if (!g) return;
+  if (g->mode != MODE_AI) return;
+  won = game_player_won(g);
+  mult = ai_score_mult(g->difficulty);
+  if (won) {
+    board_count_side(&g->board, g->player_side, &men, &kings);
+    bonus = 300 + 15L * men + 25L * kings;
+    if (g->hints_used == 0) bonus += 40;
+    if (g->undos_used == 0) bonus += 25;
+    g->score += bonus * mult;
+    g->stat_w[g->difficulty]++;
+  } else if (g->status == ST_DRAW) {
+    g->score += 80L * mult;
+    g->stat_d[g->difficulty]++;
+  } else {
+    g->stat_l[g->difficulty]++;
+  }
+}
+
+void game_add_highscore(Game *g, long when) {
+  ScoreEntry e;
+  int i, n, d;
+  if (!g || g->mode != MODE_AI || g->score <= 0) return;
+  d = g->difficulty;
+  e.score = g->score;
+  e.difficulty = d;
+  e.moves = g->ply;
+  e.when = when;
+  n = g->score_n[d];
+  for (i = 0; i < n; i++) {
+    if (e.score > g->scores[d][i].score) break;
+  }
+  if (i >= N_SCORES) return;
+  if (n < N_SCORES) n++;
+  if (i < n - 1) {
+    memmove(&g->scores[d][i + 1], &g->scores[d][i],
+            sizeof(ScoreEntry) * (size_t)(n - 1 - i));
+  }
+  g->scores[d][i] = e;
+  g->score_n[d] = n;
+}
+
+int game_over(const Game *g) {
+  return g && g->status != ST_PLAYING;
+}
+
+int game_player_won(const Game *g) {
+  if (!g) return 0;
+  if (g->player_side == SIDE_RED) return g->status == ST_WIN_RED;
+  return g->status == ST_WIN_BLACK;
+}
+
+int game_is_draw(const Game *g) {
+  return g && g->status == ST_DRAW;
+}
+
+const char *game_mode_name(int mode) {
+  return mode == MODE_HOTSEAT ? "Two players" : "vs Computer";
+}
+
+const char *game_status_text(const Game *g) {
+  if (!g) return "";
+  if (g->status == ST_DRAW) return "Draw";
+  if (g->status == ST_WIN_RED) return "Red wins";
+  if (g->status == ST_WIN_BLACK) return "Black wins";
+  return g->side == SIDE_RED ? "Red to move" : "Black to move";
+}
+
+static void strip_nl(char *s) {
+  size_t L = strlen(s);
+  while (L > 0 && (s[L - 1] == '\n' || s[L - 1] == '\r')) s[--L] = '\0';
+}
+
+int game_save(const Game *g, const char *path) {
+  FILE *f;
+  int r, c, i;
+  if (!g || !path) return 0;
+  f = fopen(path, "w");
+  if (!f) return 0;
+  fprintf(f, "magic=CHK1\n");
+  fprintf(f, "mode=%d\n", g->mode);
+  fprintf(f, "diff=%d\n", g->difficulty);
+  fprintf(f, "side=%d\n", g->side);
+  fprintf(f, "status=%d\n", g->status);
+  fprintf(f, "score=%ld\n", g->score);
+  fprintf(f, "ply=%d\n", g->ply);
+  fprintf(f, "idle=%d\n", g->idle_plies);
+  fprintf(f, "capr=%d\n", g->captures_red);
+  fprintf(f, "capb=%d\n", g->captures_black);
+  fprintf(f, "crnr=%d\n", g->crowns_red);
+  fprintf(f, "crnb=%d\n", g->crowns_black);
+  fprintf(f, "hints=%d\n", g->hints_used);
+  fprintf(f, "undos=%d\n", g->undos_used);
+  fprintf(f, "pside=%d\n", g->player_side);
+  fprintf(f, "rng=%u\n", g->rng);
+  for (r = 0; r < BOARD_N; r++) {
+    for (c = 0; c < BOARD_N; c++) {
+      fprintf(f, "s%d%d=%u\n", r, c, (unsigned)g->board.sq[r][c]);
+    }
+  }
+  fprintf(f, "hist=%d\n", g->hist_n);
+  for (i = 0; i < g->hist_n && i < HIST_MAX; i++) {
+    fprintf(f, "hs%d=%d,%ld\n", i, g->hist_side[i], g->hist_score[i]);
+    for (r = 0; r < BOARD_N; r++) {
+      for (c = 0; c < BOARD_N; c++) {
+        fprintf(f, "hb=%d,%d,%d,%u\n", i, r, c,
+                (unsigned)g->hist_board[i].sq[r][c]);
+      }
+    }
+  }
+  fclose(f);
+  return 1;
+}
+
+int game_load(Game *g, const char *path) {
+  FILE *f;
+  char line[160];
+  int got = 0;
+  ScoreEntry scores[N_DIFF][N_SCORES];
+  int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF];
+  if (!g || !path) return 0;
+  f = fopen(path, "r");
+  if (!f) return 0;
+  keep_meta(g, scores, score_n, w, l, d);
+  memset(g, 0, sizeof(*g));
+  restore_meta(g, scores, score_n, w, l, d);
+  g->player_side = SIDE_RED;
+  g->difficulty = DIFF_MEDIUM;
+  while (fgets(line, sizeof(line), f)) {
+    char *eq = strchr(line, '=');
+    char *val;
+    if (!eq) continue;
+    *eq = '\0';
+    val = eq + 1;
+    strip_nl(val);
+    if (strcmp(line, "magic") == 0) got = (strcmp(val, "CHK1") == 0);
+    else if (strcmp(line, "mode") == 0) g->mode = atoi(val);
+    else if (strcmp(line, "diff") == 0) g->difficulty = atoi(val);
+    else if (strcmp(line, "side") == 0) g->side = atoi(val);
+    else if (strcmp(line, "status") == 0) g->status = atoi(val);
+    else if (strcmp(line, "score") == 0) g->score = atol(val);
+    else if (strcmp(line, "ply") == 0) g->ply = atoi(val);
+    else if (strcmp(line, "idle") == 0) g->idle_plies = atoi(val);
+    else if (strcmp(line, "capr") == 0) g->captures_red = atoi(val);
+    else if (strcmp(line, "capb") == 0) g->captures_black = atoi(val);
+    else if (strcmp(line, "crnr") == 0) g->crowns_red = atoi(val);
+    else if (strcmp(line, "crnb") == 0) g->crowns_black = atoi(val);
+    else if (strcmp(line, "hints") == 0) g->hints_used = atoi(val);
+    else if (strcmp(line, "undos") == 0) g->undos_used = atoi(val);
+    else if (strcmp(line, "pside") == 0) g->player_side = atoi(val);
+    else if (strcmp(line, "rng") == 0) g->rng = (unsigned)strtoul(val, 0, 10);
+    else if (strcmp(line, "hist") == 0) {
+      g->hist_n = atoi(val);
+      if (g->hist_n < 0) g->hist_n = 0;
+      if (g->hist_n > HIST_MAX) g->hist_n = HIST_MAX;
+    } else if (line[0] == 's' && strlen(line) == 3 && line[1] >= '0' && line[1] <= '7') {
+      int r = line[1] - '0', c = line[2] - '0';
+      if (r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N)
+        g->board.sq[r][c] = (unsigned char)atoi(val);
+    } else if (line[0] == 'h' && line[1] == 's') {
+      int i = atoi(line + 2);
+      long sc = 0;
+      int sd = 0;
+      if (i >= 0 && i < HIST_MAX && sscanf(val, "%d,%ld", &sd, &sc) == 2) {
+        g->hist_side[i] = sd;
+        g->hist_score[i] = sc;
+      }
+    } else if (strcmp(line, "hb") == 0) {
+      int i = 0, r = 0, c = 0;
+      unsigned v = 0;
+      if (sscanf(val, "%d,%d,%d,%u", &i, &r, &c, &v) == 4 &&
+          i >= 0 && i < HIST_MAX && r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N)
+        g->hist_board[i].sq[r][c] = (unsigned char)v;
+    }
+  }
+  fclose(f);
+  if (!got) return 0;
+  if (g->mode != MODE_HOTSEAT) g->mode = MODE_AI;
+  if (g->difficulty < 0 || g->difficulty >= N_DIFF) g->difficulty = DIFF_MEDIUM;
+  if (g->side != SIDE_BLACK) g->side = SIDE_RED;
+  if (g->player_side != SIDE_BLACK) g->player_side = SIDE_RED;
+  if (g->hist_n <= 0) game_push_hist(g);
+  return 1;
+}
+
+int game_save_meta(const Game *g, const char *path) {
+  FILE *f;
+  int d, i;
+  if (!g || !path) return 0;
+  f = fopen(path, "w");
+  if (!f) return 0;
+  fprintf(f, "magic=CHKM1\n");
+  fprintf(f, "lastdiff=%d\n", g->difficulty);
+  for (d = 0; d < N_DIFF; d++) {
+    fprintf(f, "n%d=%d\n", d, g->score_n[d]);
+    fprintf(f, "w%d=%d\n", d, g->stat_w[d]);
+    fprintf(f, "l%d=%d\n", d, g->stat_l[d]);
+    fprintf(f, "d%d=%d\n", d, g->stat_d[d]);
+    for (i = 0; i < g->score_n[d] && i < N_SCORES; i++) {
+      fprintf(f, "e%d%d=%ld,%d,%ld\n", d, i,
+              g->scores[d][i].score,
+              g->scores[d][i].moves,
+              g->scores[d][i].when);
+    }
+  }
+  fclose(f);
+  return 1;
+}
+
+int game_load_meta(Game *g, const char *path) {
+  FILE *f;
+  char line[160];
+  int ok = 0;
+  if (!g || !path) return 0;
+  f = fopen(path, "r");
+  if (!f) return 0;
+  memset(g->scores, 0, sizeof(g->scores));
+  memset(g->score_n, 0, sizeof(g->score_n));
+  memset(g->stat_w, 0, sizeof(g->stat_w));
+  memset(g->stat_l, 0, sizeof(g->stat_l));
+  memset(g->stat_d, 0, sizeof(g->stat_d));
+  while (fgets(line, sizeof(line), f)) {
+    char *eq = strchr(line, '=');
+    char *val;
+    if (!eq) continue;
+    *eq = '\0';
+    val = eq + 1;
+    strip_nl(val);
+    if (strcmp(line, "magic") == 0) ok = (strcmp(val, "CHKM1") == 0);
+    else if (strcmp(line, "lastdiff") == 0) {
+      int df = atoi(val);
+      if (df >= 0 && df < N_DIFF) g->difficulty = df;
+    } else if (line[0] == 'n' && line[1] >= '0' && line[1] < '0' + N_DIFF) {
+      int d = line[1] - '0';
+      g->score_n[d] = atoi(val);
+      if (g->score_n[d] > N_SCORES) g->score_n[d] = N_SCORES;
+      if (g->score_n[d] < 0) g->score_n[d] = 0;
+    } else if (line[0] == 'w' && line[1] >= '0' && line[1] < '0' + N_DIFF)
+      g->stat_w[line[1] - '0'] = atoi(val);
+    else if (line[0] == 'l' && line[1] >= '0' && line[1] < '0' + N_DIFF)
+      g->stat_l[line[1] - '0'] = atoi(val);
+    else if (line[0] == 'd' && line[1] >= '0' && line[1] < '0' + N_DIFF)
+      g->stat_d[line[1] - '0'] = atoi(val);
+    else if (line[0] == 'e' && strlen(line) >= 3) {
+      int d = line[1] - '0';
+      int i = line[2] - '0';
+      long sc = 0, when = 0;
+      int mv = 0;
+      if (d >= 0 && d < N_DIFF && i >= 0 && i < N_SCORES &&
+          sscanf(val, "%ld,%d,%ld", &sc, &mv, &when) == 3) {
+        g->scores[d][i].score = sc;
+        g->scores[d][i].moves = mv;
+        g->scores[d][i].when = when;
+        g->scores[d][i].difficulty = d;
+      }
+    }
+  }
+  fclose(f);
+  return ok;
+}

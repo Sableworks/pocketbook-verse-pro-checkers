@@ -1,0 +1,1089 @@
+#include "inkview.h"
+#include "game.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#ifndef KEY_HOME
+#define KEY_HOME 0x1a
+#endif
+
+#define APP_DISPLAY_NAME "Checkers"
+#define APP_CREDIT "made by Mateusz Blumensztajn (Sableworks)"
+#define SPLASH_TIMER_NAME "chk_splash"
+#define AI_TIMER_NAME "chk_ai"
+#define SPLASH_MS 1500
+#define AI_DELAY_MS 280
+
+#define SAVE_FILE FLASHDIR "/.checkers_save.ini"
+#define META_FILE FLASHDIR "/.checkers_scores.ini"
+
+#define FONT_TITLE 42
+#define FONT_UI 24
+#define FONT_SMALL 20
+#define FONT_PIECE 28
+
+#define COL_BG 0xF3EBDD
+#define COL_LIGHT 0xE6D3B0
+#define COL_DARK 0x3E6B46
+#define COL_RED 0xC0392B
+#define COL_RED_RIM 0x7B241C
+#define COL_BLK 0x222222
+#define COL_BLK_RIM 0x111111
+#define COL_KING 0xD4A017
+#define COL_SEL 0xF1C40F
+#define COL_MOVE 0x1A5276
+#define COL_CAP 0xE67E22
+#define COL_LAST 0x5D6D7E
+#define COL_HUD 0x2C3E50
+#define COL_BTN 0xD6C4A1
+#define COL_BTN_INK 0x1B2631
+#define COL_LINE 0x6E5B3E
+
+enum {
+  SCR_SPLASH = 0,
+  SCR_MENU,
+  SCR_DIFF,
+  SCR_PLAY,
+  SCR_PAUSE,
+  SCR_OVER,
+  SCR_SCORES,
+  SCR_STATS,
+  SCR_RULES
+};
+
+enum {
+  BTN_UNDO = 0,
+  BTN_HINT,
+  BTN_MENU,
+  N_PLAY_BTN
+};
+
+typedef struct {
+  int x, y, w, h;
+} Rect;
+
+static struct {
+  int sw, sh;
+  int screen;
+  int splash;
+  int menu_sel;
+  int diff_sel;
+  int score_tab;
+  int rules_scroll;
+  int has_save;
+
+  ifont *font_title;
+  ifont *font_ui;
+  ifont *font_small;
+  ifont *font_piece;
+
+  Game game;
+  Move legal[MAX_MOVES];
+  int nlegal;
+  int sel_r, sel_c;
+  int hint_r0, hint_c0, hint_r1, hint_c1;
+  int hint_on;
+  int last_r0, last_c0, last_r1, last_c1;
+  int last_on;
+  int thinking;
+  int flip;
+
+  int bx, by, cell;
+  Rect play_btn[N_PLAY_BTN];
+  Rect menu_btn[8];
+  int n_menu;
+  Rect diff_btn[N_DIFF];
+  Rect over_btn[3];
+  Rect pause_btn[5];
+} ui;
+
+static void draw_screen(void);
+static void persist_all(void);
+static void go_play(int fresh);
+static void after_human_move(void);
+static void ai_tick(void);
+static void splash_timer(void);
+
+static int hit(const Rect *r, int x, int y) {
+  return r && x >= r->x && y >= r->y && x < r->x + r->w && y < r->y + r->h;
+}
+
+static void set_rect(Rect *r, int x, int y, int w, int h) {
+  r->x = x;
+  r->y = y;
+  r->w = w;
+  r->h = h;
+}
+
+static void fill_circle(int cx, int cy, int rad, int color) {
+  int y;
+  for (y = -rad; y <= rad; y++) {
+    int x = 0, rr = rad * rad - y * y;
+    if (rr < 0) continue;
+    while (x * x < rr) x++;
+    if (x > 0) x--;
+    if (x >= 0) FillArea(cx - x, cy + y, 2 * x + 1, 1, color);
+  }
+}
+
+static void draw_btn(Rect r, const char *label, int ink, int fill) {
+  FillArea(r.x, r.y, r.w, r.h, fill);
+  DrawRect(r.x, r.y, r.w, r.h, COL_LINE);
+  if (ui.font_ui) SetFont(ui.font_ui, ink);
+  DrawTextRect(r.x + 6, r.y, r.w - 12, r.h, label, ALIGN_CENTER | VALIGN_MIDDLE);
+}
+
+static const char *save_path(void) { return SAVE_FILE; }
+static const char *meta_path(void) { return META_FILE; }
+
+static int file_exists(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  fclose(f);
+  return 1;
+}
+
+static void persist_all(void) {
+  if (ui.game.status == ST_PLAYING) game_save(&ui.game, save_path());
+  game_save_meta(&ui.game, meta_path());
+}
+
+static void reload_legal(void) {
+  ui.nlegal = game_legal(&ui.game, ui.legal, MAX_MOVES);
+}
+
+static int piece_can_move(int r, int c) {
+  int i;
+  for (i = 0; i < ui.nlegal; i++) {
+    if (move_starts(&ui.legal[i], r, c)) return 1;
+  }
+  return 0;
+}
+
+static int human_turn(void) {
+  if (ui.game.status != ST_PLAYING) return 0;
+  if (ui.thinking) return 0;
+  if (ui.game.mode == MODE_HOTSEAT) return 1;
+  return ui.game.side == ui.game.player_side;
+}
+
+static void vis_rc(int r, int c, int *vr, int *vc) {
+  if (ui.flip) {
+    *vr = 7 - r;
+    *vc = 7 - c;
+  } else {
+    *vr = r;
+    *vc = c;
+  }
+}
+
+static void tap_to_sq(int x, int y, int *r, int *c) {
+  int vr, vc;
+  *r = *c = -1;
+  if (ui.cell <= 0) return;
+  if (x < ui.bx || y < ui.by) return;
+  vc = (x - ui.bx) / ui.cell;
+  vr = (y - ui.by) / ui.cell;
+  if (vr < 0 || vr >= 8 || vc < 0 || vc >= 8) return;
+  if (ui.flip) {
+    *r = 7 - vr;
+    *c = 7 - vc;
+  } else {
+    *r = vr;
+    *c = vc;
+  }
+}
+
+static void layout_board(void) {
+  int hud = 118;
+  int bar = 96;
+  int maxw = ui.sw - 20;
+  int maxh = ui.sh - hud - bar - 16;
+  int side = maxw < maxh ? maxw : maxh;
+  ui.cell = side / 8;
+  if (ui.cell < 40) ui.cell = 40;
+  side = ui.cell * 8;
+  ui.bx = (ui.sw - side) / 2;
+  ui.by = hud + (maxh - side) / 2;
+  if (ui.by < hud) ui.by = hud;
+}
+
+static void draw_piece_at(int cx, int cy, int rad, int p) {
+  int red = (p == SQ_RED || p == SQ_RED_KING);
+  int fill = red ? COL_RED : COL_BLK;
+  int rim = red ? COL_RED_RIM : COL_BLK_RIM;
+  fill_circle(cx, cy, rad, rim);
+  fill_circle(cx, cy, rad - 3, fill);
+  fill_circle(cx - rad / 4, cy - rad / 4, rad / 5, red ? 0xE74C3C : 0x555555);
+  if (piece_is_king(p)) {
+    fill_circle(cx, cy, rad / 3, COL_KING);
+    if (ui.font_small) {
+      SetFont(ui.font_small, COL_BLK);
+      DrawTextRect(cx - rad, cy - rad / 3, rad * 2, rad, "K",
+                   ALIGN_CENTER | VALIGN_MIDDLE);
+    }
+  }
+}
+
+static void draw_board(void) {
+  int r, c, i;
+  int marks[8][8];
+  memset(marks, 0, sizeof(marks));
+  if (ui.sel_r >= 0) {
+    marks[ui.sel_r][ui.sel_c] = 1;
+    for (i = 0; i < ui.nlegal; i++) {
+      int nr, nc;
+      if (!move_starts(&ui.legal[i], ui.sel_r, ui.sel_c)) continue;
+      if (move_next_from(&ui.legal[i], ui.sel_r, ui.sel_c, &nr, &nc))
+        marks[nr][nc] = ui.legal[i].captures ? 3 : 2;
+    }
+  }
+  if (ui.hint_on) {
+    if (board_inb(ui.hint_r0, ui.hint_c0)) marks[ui.hint_r0][ui.hint_c0] = 4;
+    if (board_inb(ui.hint_r1, ui.hint_c1)) marks[ui.hint_r1][ui.hint_c1] = 4;
+  }
+
+  for (r = 0; r < 8; r++) {
+    for (c = 0; c < 8; c++) {
+      int vr, vc, x, y, dark;
+      int p, mk;
+      vis_rc(r, c, &vr, &vc);
+      x = ui.bx + vc * ui.cell;
+      y = ui.by + vr * ui.cell;
+      dark = board_dark(r, c);
+      FillArea(x, y, ui.cell, ui.cell, dark ? COL_DARK : COL_LIGHT);
+      if (ui.last_on && ((r == ui.last_r0 && c == ui.last_c0) ||
+                         (r == ui.last_r1 && c == ui.last_c1))) {
+        DrawRect(x + 1, y + 1, ui.cell - 2, ui.cell - 2, COL_LAST);
+        DrawRect(x + 2, y + 2, ui.cell - 4, ui.cell - 4, COL_LAST);
+      }
+      mk = marks[r][c];
+      if (mk == 1) FillArea(x + 3, y + 3, ui.cell - 6, ui.cell - 6, COL_SEL);
+      if (mk == 4) DrawRect(x + 4, y + 4, ui.cell - 8, ui.cell - 8, COL_SEL);
+      p = ui.game.board.sq[r][c];
+      if (piece_alive(p)) {
+        draw_piece_at(x + ui.cell / 2, y + ui.cell / 2, ui.cell / 2 - 6, p);
+      } else if (mk == 2 || mk == 3) {
+        fill_circle(x + ui.cell / 2, y + ui.cell / 2, ui.cell / 8,
+                    mk == 3 ? COL_CAP : COL_MOVE);
+      }
+      if (human_turn() && piece_can_move(r, c) && ui.sel_r < 0 &&
+          board_has_capture(&ui.game.board, ui.game.side)) {
+        DrawRect(x + 2, y + 2, ui.cell - 4, ui.cell - 4, COL_CAP);
+      }
+    }
+  }
+  DrawRect(ui.bx - 1, ui.by - 1, ui.cell * 8 + 2, ui.cell * 8 + 2, COL_LINE);
+}
+
+static void draw_hud(void) {
+  char line[128];
+  int y = 12;
+  FillArea(0, 0, ui.sw, ui.by - 4, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(16, y, ui.sw - 32, 48, APP_DISPLAY_NAME, ALIGN_LEFT | VALIGN_MIDDLE);
+  snprintf(line, sizeof(line), "Score  %ld", ui.game.score);
+  if (ui.font_title) SetFont(ui.font_title, COL_RED);
+  DrawTextRect(16, y, ui.sw - 32, 48, line, ALIGN_RIGHT | VALIGN_MIDDLE);
+
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  if (ui.game.mode == MODE_AI) {
+    snprintf(line, sizeof(line), "%s  ·  %s  ·  ×%d",
+             game_status_text(&ui.game),
+             ai_diff_name(ui.game.difficulty),
+             ai_score_mult(ui.game.difficulty));
+  } else {
+    snprintf(line, sizeof(line), "%s  ·  %s",
+             game_status_text(&ui.game), game_mode_name(ui.game.mode));
+  }
+  DrawTextRect(16, 62, ui.sw - 32, 28, line, ALIGN_LEFT | VALIGN_MIDDLE);
+  snprintf(line, sizeof(line), "Taken %d–%d",
+           ui.game.captures_red, ui.game.captures_black);
+  DrawTextRect(16, 62, ui.sw - 32, 28, line, ALIGN_RIGHT | VALIGN_MIDDLE);
+}
+
+static void layout_play_buttons(void) {
+  int gap = 12;
+  int w = (ui.sw - 16 - 2 * gap) / 3;
+  int y = ui.sh - 88;
+  int h = 72;
+  set_rect(&ui.play_btn[BTN_UNDO], 8, y, w, h);
+  set_rect(&ui.play_btn[BTN_HINT], 8 + w + gap, y, w, h);
+  set_rect(&ui.play_btn[BTN_MENU], 8 + 2 * (w + gap), y, w, h);
+}
+
+static void draw_play(void) {
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  layout_board();
+  layout_play_buttons();
+  draw_hud();
+  draw_board();
+  draw_btn(ui.play_btn[BTN_UNDO], "Undo", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.play_btn[BTN_HINT], "Hint", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.play_btn[BTN_MENU], "Menu", 0xFFFFFF, COL_HUD);
+  if (ui.thinking && ui.font_small) {
+    SetFont(ui.font_small, COL_HUD);
+    DrawTextRect(16, ui.sh - 118, ui.sw - 32, 24, "Computer is thinking…",
+                 ALIGN_CENTER | VALIGN_MIDDLE);
+  }
+  FullUpdate();
+}
+
+static void draw_splash(void) {
+  ClearScreen();
+  SetPanelType(0);
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, ui.sh / 2 - 90, ui.sw - 40, 70, APP_DISPLAY_NAME,
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
+  DrawTextRect(24, ui.sh / 2, ui.sw - 48, 80, APP_CREDIT,
+               ALIGN_CENTER | VALIGN_TOP);
+  FullUpdate();
+}
+
+static void layout_menu(void) {
+  int n = ui.has_save ? 7 : 6;
+  int i, top, h, gap, w;
+  ui.n_menu = n;
+  w = ui.sw - 48;
+  h = 78;
+  gap = 12;
+  top = 150;
+  if (top + n * (h + gap) > ui.sh - 40) {
+    h = (ui.sh - 190) / n - gap;
+    if (h < 56) h = 56;
+  }
+  for (i = 0; i < n; i++) {
+    set_rect(&ui.menu_btn[i], 24, top + i * (h + gap), w, h);
+  }
+}
+
+static const char *menu_label(int i) {
+  int k = 0;
+  if (ui.has_save) {
+    if (i == k++) return "Continue";
+  }
+  if (i == k++) return "New game vs Computer";
+  if (i == k++) return "Two players";
+  if (i == k++) return "High scores";
+  if (i == k++) return "Statistics";
+  if (i == k++) return "How to play";
+  return "Exit";
+}
+
+static void draw_menu(void) {
+  int i;
+  ClearScreen();
+  SetPanelType(0);
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 28, ui.sw - 40, 56, APP_DISPLAY_NAME,
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  DrawTextRect(20, 84, ui.sw - 40, 40, "English draughts · PocketBook",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  layout_menu();
+  for (i = 0; i < ui.n_menu; i++) {
+    int hi = (i == ui.menu_sel);
+    draw_btn(ui.menu_btn[i], menu_label(i),
+             hi ? 0xFFFFFF : COL_BTN_INK,
+             hi ? COL_HUD : COL_BTN);
+  }
+  FullUpdate();
+}
+
+static void draw_diff(void) {
+  static const char *sub[N_DIFF] = {
+    "Relaxed play. The opponent makes mistakes.",
+    "A fair game. Looks one or two moves ahead.",
+    "Strong play. Thinks several moves deep.",
+    "Best effort. Long search, almost no errors."
+  };
+  int i, top = 150, h = 96, gap = 14, w = ui.sw - 48;
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 28, ui.sw - 40, 56, "Difficulty",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  DrawTextRect(24, 88, ui.sw - 48, 48,
+               "Higher levels score more points.",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  for (i = 0; i < N_DIFF; i++) {
+    char lab[80];
+    int hi = (i == ui.diff_sel);
+    set_rect(&ui.diff_btn[i], 24, top + i * (h + gap), w, h);
+    snprintf(lab, sizeof(lab), "%s   ×%d score", ai_diff_name(i), ai_score_mult(i));
+    FillArea(ui.diff_btn[i].x, ui.diff_btn[i].y, ui.diff_btn[i].w, ui.diff_btn[i].h,
+             hi ? COL_HUD : COL_BTN);
+    DrawRect(ui.diff_btn[i].x, ui.diff_btn[i].y, ui.diff_btn[i].w, ui.diff_btn[i].h, COL_LINE);
+    if (ui.font_ui) SetFont(ui.font_ui, hi ? 0xFFFFFF : COL_BTN_INK);
+    DrawTextRect(ui.diff_btn[i].x + 16, ui.diff_btn[i].y + 8,
+                 ui.diff_btn[i].w - 32, 40, lab, ALIGN_LEFT | VALIGN_MIDDLE);
+    if (ui.font_small) SetFont(ui.font_small, hi ? 0xEEEEEE : COL_HUD);
+    DrawTextRect(ui.diff_btn[i].x + 16, ui.diff_btn[i].y + 48,
+                 ui.diff_btn[i].w - 32, 40, sub[i], ALIGN_LEFT | VALIGN_MIDDLE);
+  }
+  FullUpdate();
+}
+
+static void draw_pause(void) {
+  int i, w = ui.sw - 80, h = 72, gap = 12, top;
+  const char *labs[] = {"Resume", "Undo", "Hint", "Resign", "Main menu"};
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 40, ui.sw - 40, 56, "Paused", ALIGN_CENTER | VALIGN_MIDDLE);
+  top = 140;
+  for (i = 0; i < 5; i++) {
+    set_rect(&ui.pause_btn[i], 40, top + i * (h + gap), w, h);
+    draw_btn(ui.pause_btn[i], labs[i], COL_BTN_INK,
+             i == 3 ? 0xE6B0AA : COL_BTN);
+  }
+  FullUpdate();
+}
+
+static void draw_over(void) {
+  char buf[192];
+  const char *title = "Game over";
+  int top, w = ui.sw - 48, h = 76;
+  if (ui.game.mode == MODE_AI) {
+    if (game_is_draw(&ui.game)) title = "Draw";
+    else if (game_player_won(&ui.game)) title = "You win";
+    else title = "You lose";
+  } else {
+    title = game_status_text(&ui.game);
+  }
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 40, ui.sw - 40, 64, title, ALIGN_CENTER | VALIGN_MIDDLE);
+  snprintf(buf, sizeof(buf),
+           "Score  %ld\n%s\nCaptures  %d–%d   Crowns  %d–%d\nMoves  %d",
+           ui.game.score,
+           ui.game.mode == MODE_AI ? ai_diff_name(ui.game.difficulty)
+                                   : game_mode_name(ui.game.mode),
+           ui.game.captures_red, ui.game.captures_black,
+           ui.game.crowns_red, ui.game.crowns_black,
+           ui.game.ply);
+  if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
+  DrawTextRect(32, 120, ui.sw - 64, 280, buf, ALIGN_CENTER | VALIGN_TOP);
+  top = ui.sh - 280;
+  set_rect(&ui.over_btn[0], 24, top, w, h);
+  set_rect(&ui.over_btn[1], 24, top + h + 12, w, h);
+  set_rect(&ui.over_btn[2], 24, top + 2 * (h + 12), w, h);
+  draw_btn(ui.over_btn[0], "Play again", 0xFFFFFF, COL_HUD);
+  draw_btn(ui.over_btn[1], "High scores", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.over_btn[2], "Main menu", COL_BTN_INK, COL_BTN);
+  FullUpdate();
+}
+
+static void draw_scores(void) {
+  char line[128];
+  int i, y;
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 24, ui.sw - 40, 50, "High scores",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
+  snprintf(line, sizeof(line), "%s   ×%d",
+           ai_diff_name(ui.score_tab), ai_score_mult(ui.score_tab));
+  DrawTextRect(20, 80, ui.sw - 40, 36, line, ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_LINE);
+  DrawTextRect(20, 118, ui.sw - 40, 28, "Tap sides or ◄ ► to change level",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  y = 160;
+  if (ui.game.score_n[ui.score_tab] == 0) {
+    if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
+    DrawTextRect(24, 220, ui.sw - 48, 80, "No scores yet.",
+                 ALIGN_CENTER | VALIGN_MIDDLE);
+  } else {
+    for (i = 0; i < ui.game.score_n[ui.score_tab]; i++) {
+      ScoreEntry *e = &ui.game.scores[ui.score_tab][i];
+      snprintf(line, sizeof(line), "%2d.   %6ld    %d moves",
+               i + 1, e->score, e->moves);
+      FillArea(24, y, ui.sw - 48, 56, (i & 1) ? COL_BTN : 0xEADDC8);
+      if (ui.font_ui) SetFont(ui.font_ui, COL_BTN_INK);
+      DrawTextRect(36, y, ui.sw - 72, 56, line, ALIGN_LEFT | VALIGN_MIDDLE);
+      y += 60;
+    }
+  }
+  FullUpdate();
+}
+
+static void draw_stats(void) {
+  char line[160];
+  int d, y = 150;
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 28, ui.sw - 40, 56, "Statistics",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  DrawTextRect(24, 90, ui.sw - 48, 40, "Games vs computer",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  for (d = 0; d < N_DIFF; d++) {
+    int t = ui.game.stat_w[d] + ui.game.stat_l[d] + ui.game.stat_d[d];
+    snprintf(line, sizeof(line), "%s\n%d wins   %d losses   %d draws   (%d)",
+             ai_diff_name(d), ui.game.stat_w[d], ui.game.stat_l[d],
+             ui.game.stat_d[d], t);
+    FillArea(24, y, ui.sw - 48, 100, COL_BTN);
+    DrawRect(24, y, ui.sw - 48, 100, COL_LINE);
+    if (ui.font_ui) SetFont(ui.font_ui, COL_BTN_INK);
+    DrawTextRect(36, y + 8, ui.sw - 72, 84, line, ALIGN_LEFT | VALIGN_MIDDLE);
+    y += 112;
+  }
+  FullUpdate();
+}
+
+static void draw_rules(void) {
+  const char *text =
+      "English / American checkers on an 8×8 board.\n\n"
+      "You play Red from the bottom and move first. "
+      "Men walk diagonally forward. Kings walk one square in any diagonal.\n\n"
+      "Jumping is mandatory. If several jumps exist you may choose any of them. "
+      "A man that reaches the last rank becomes a king and stops.\n\n"
+      "Score: 30 per capture, +30 for a king, 50 for crowning, "
+      "multi-jump bonus, then a win bonus. "
+      "Difficulty multiplies everything (Easy ×1 … Expert ×4). "
+      "Hint −20, Undo −10.\n\n"
+      "A game is a draw after 40 moves each with no capture or crown.\n\n"
+      "Tap a piece, then a highlighted square. "
+      "Hardware ◄ ► step the menu. Home leaves the app.";
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 20, ui.sw - 40, 50, "How to play",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
+  DrawTextRect(28, 80, ui.sw - 56, ui.sh - 120, text, ALIGN_LEFT | VALIGN_TOP);
+  FullUpdate();
+}
+
+static void draw_screen(void) {
+  switch (ui.screen) {
+    case SCR_SPLASH: draw_splash(); break;
+    case SCR_MENU: draw_menu(); break;
+    case SCR_DIFF: draw_diff(); break;
+    case SCR_PLAY: draw_play(); break;
+    case SCR_PAUSE: draw_pause(); break;
+    case SCR_OVER: draw_over(); break;
+    case SCR_SCORES: draw_scores(); break;
+    case SCR_STATS: draw_stats(); break;
+    case SCR_RULES: draw_rules(); break;
+    default: draw_menu(); break;
+  }
+}
+
+static void go_menu(void) {
+  ui.screen = SCR_MENU;
+  ui.has_save = file_exists(save_path());
+  if (ui.menu_sel >= ui.n_menu) ui.menu_sel = 0;
+  layout_menu();
+  if (ui.menu_sel >= ui.n_menu) ui.menu_sel = 0;
+  draw_screen();
+}
+
+static void finish_match(void) {
+  ui.thinking = 0;
+  ui.hint_on = 0;
+  ui.sel_r = ui.sel_c = -1;
+  if (ui.game.mode == MODE_AI) {
+    game_add_highscore(&ui.game, (long)time(0));
+  }
+  remove(save_path());
+  persist_all();
+  ui.has_save = 0;
+  ui.screen = SCR_OVER;
+  draw_screen();
+}
+
+static void apply_move(const Move *m) {
+  ui.last_r0 = m->r[0];
+  ui.last_c0 = m->c[0];
+  ui.last_r1 = m->r[m->len - 1];
+  ui.last_c1 = m->c[m->len - 1];
+  ui.last_on = 1;
+  ui.hint_on = 0;
+  ui.sel_r = ui.sel_c = -1;
+  game_play(&ui.game, m);
+  ui.flip = (ui.game.mode == MODE_HOTSEAT && ui.game.side == SIDE_BLACK);
+  reload_legal();
+  if (ui.game.status != ST_PLAYING) {
+    finish_match();
+    return;
+  }
+  persist_all();
+}
+
+static void ai_tick(void) {
+  Move m;
+  if (ui.screen != SCR_PLAY) return;
+  if (ui.game.status != ST_PLAYING) return;
+  if (ui.game.mode != MODE_AI) return;
+  if (ui.game.side == ui.game.player_side) return;
+  ShowHourglass();
+  if (!ai_choose(&ui.game.board, ui.game.side, ui.game.difficulty,
+                 &ui.game.rng, &m)) {
+    HideHourglass();
+    ui.thinking = 0;
+    ui.game.status = (ui.game.side == SIDE_RED) ? ST_WIN_BLACK : ST_WIN_RED;
+    game_finish_score(&ui.game);
+    finish_match();
+    return;
+  }
+  apply_move(&m);
+  HideHourglass();
+  ui.thinking = 0;
+  if (ui.screen == SCR_PLAY) draw_play();
+}
+
+static void after_human_move(void) {
+  if (ui.game.status != ST_PLAYING) return;
+  if (ui.game.mode == MODE_AI && ui.game.side != ui.game.player_side) {
+    ui.thinking = 1;
+    draw_play();
+    SetHardTimer(AI_TIMER_NAME, ai_tick, AI_DELAY_MS);
+    return;
+  }
+  draw_play();
+}
+
+static void start_new(int mode, int diff) {
+  game_init(&ui.game, mode, diff, SIDE_RED, (unsigned)time(0));
+  ui.sel_r = ui.sel_c = -1;
+  ui.hint_on = ui.last_on = 0;
+  ui.thinking = 0;
+  ui.flip = 0;
+  reload_legal();
+  persist_all();
+  go_play(0);
+}
+
+static void go_play(int fresh) {
+  (void)fresh;
+  ui.screen = SCR_PLAY;
+  ui.sel_r = ui.sel_c = -1;
+  ui.thinking = 0;
+  ui.flip = (ui.game.mode == MODE_HOTSEAT && ui.game.side == SIDE_BLACK);
+  reload_legal();
+  SetPanelType(0);
+  draw_play();
+  if (ui.game.mode == MODE_AI && ui.game.side != ui.game.player_side &&
+      ui.game.status == ST_PLAYING) {
+    ui.thinking = 1;
+    SetHardTimer(AI_TIMER_NAME, ai_tick, AI_DELAY_MS);
+  }
+}
+
+static void do_undo(void) {
+  int vs_ai = (ui.game.mode == MODE_AI);
+  if (ui.thinking) return;
+  if (!game_undo(&ui.game, vs_ai)) {
+    if (vs_ai) game_undo(&ui.game, 0);
+  }
+  ui.sel_r = ui.sel_c = -1;
+  ui.hint_on = 0;
+  ui.flip = (ui.game.mode == MODE_HOTSEAT && ui.game.side == SIDE_BLACK);
+  reload_legal();
+  persist_all();
+  if (ui.screen == SCR_PAUSE) ui.screen = SCR_PLAY;
+  draw_play();
+}
+
+static void do_hint(void) {
+  Move m;
+  int depth_diff;
+  if (!human_turn()) return;
+  if (ui.nlegal <= 0) return;
+  depth_diff = ui.game.difficulty;
+  if (depth_diff < DIFF_MEDIUM) depth_diff = DIFF_MEDIUM;
+  ShowHourglass();
+  if (!ai_choose(&ui.game.board, ui.game.side, depth_diff, &ui.game.rng, &m)) {
+    HideHourglass();
+    return;
+  }
+  HideHourglass();
+  ui.hint_r0 = m.r[0];
+  ui.hint_c0 = m.c[0];
+  ui.hint_r1 = m.r[m.len - 1];
+  ui.hint_c1 = m.c[m.len - 1];
+  ui.hint_on = 1;
+  ui.game.hints_used++;
+  if (ui.game.score >= 20) ui.game.score -= 20;
+  else ui.game.score = 0;
+  persist_all();
+  if (ui.screen == SCR_PAUSE) ui.screen = SCR_PLAY;
+  draw_play();
+}
+
+static void resign_cb(int button) {
+  if (button != 1) return;
+  if (ui.game.mode == MODE_AI) {
+    ui.game.status = (ui.game.player_side == SIDE_RED) ? ST_WIN_BLACK : ST_WIN_RED;
+    ui.game.stat_l[ui.game.difficulty]++;
+  } else {
+    ui.game.status = (ui.game.side == SIDE_RED) ? ST_WIN_BLACK : ST_WIN_RED;
+  }
+  finish_match();
+}
+
+static void try_resign(void) {
+  Dialog(ICON_QUESTION, APP_DISPLAY_NAME,
+         "Resign this game?", "Resign", "Cancel", resign_cb);
+}
+
+static int pick_move(int r0, int c0, int r1, int c1, Move *out) {
+  int i, hits = 0;
+  Move found;
+  memset(&found, 0, sizeof(found));
+  for (i = 0; i < ui.nlegal; i++) {
+    int nr, nc;
+    if (!move_starts(&ui.legal[i], r0, c0)) continue;
+    if (!move_next_from(&ui.legal[i], r0, c0, &nr, &nc)) continue;
+    if (nr == r1 && nc == c1) {
+      found = ui.legal[i];
+      hits++;
+    }
+  }
+  if (hits == 1 && out) {
+    *out = found;
+    return 1;
+  }
+  /* Several multi-jumps share the same first landing: take the first; the
+   * rest of the path is forced on later taps only if unique. If not unique
+   * we still play the first complete legal jump (English: any jump is OK). */
+  if (hits > 1 && out) {
+    *out = found;
+    return 1;
+  }
+  return 0;
+}
+
+static void play_tap(int x, int y) {
+  int r, c;
+  Move m;
+  if (ui.thinking) return;
+  if (hit(&ui.play_btn[BTN_UNDO], x, y)) {
+    do_undo();
+    return;
+  }
+  if (hit(&ui.play_btn[BTN_HINT], x, y)) {
+    do_hint();
+    return;
+  }
+  if (hit(&ui.play_btn[BTN_MENU], x, y)) {
+    ui.screen = SCR_PAUSE;
+    draw_screen();
+    return;
+  }
+  if (!human_turn()) return;
+  tap_to_sq(x, y, &r, &c);
+  if (r < 0) return;
+  if (ui.sel_r >= 0 && (r != ui.sel_r || c != ui.sel_c)) {
+    if (pick_move(ui.sel_r, ui.sel_c, r, c, &m)) {
+      apply_move(&m);
+      after_human_move();
+      return;
+    }
+  }
+  if (piece_side(ui.game.board.sq[r][c]) == ui.game.side && piece_can_move(r, c)) {
+    if (ui.sel_r == r && ui.sel_c == c) {
+      ui.sel_r = ui.sel_c = -1;
+    } else {
+      ui.sel_r = r;
+      ui.sel_c = c;
+    }
+    draw_play();
+    return;
+  }
+  ui.sel_r = ui.sel_c = -1;
+  draw_play();
+}
+
+static void activate_menu(int i) {
+  const char *lab = menu_label(i);
+  if (!lab) return;
+  if (strcmp(lab, "Continue") == 0) {
+    if (game_load(&ui.game, save_path()) && ui.game.status == ST_PLAYING) {
+      go_play(0);
+    } else {
+      ui.has_save = 0;
+      draw_menu();
+    }
+    return;
+  }
+  if (strcmp(lab, "New game vs Computer") == 0) {
+    ui.screen = SCR_DIFF;
+    ui.diff_sel = ui.game.difficulty;
+    draw_screen();
+    return;
+  }
+  if (strcmp(lab, "Two players") == 0) {
+    start_new(MODE_HOTSEAT, ui.game.difficulty);
+    return;
+  }
+  if (strcmp(lab, "High scores") == 0) {
+    ui.screen = SCR_SCORES;
+    ui.score_tab = ui.game.difficulty;
+    draw_screen();
+    return;
+  }
+  if (strcmp(lab, "Statistics") == 0) {
+    ui.screen = SCR_STATS;
+    draw_screen();
+    return;
+  }
+  if (strcmp(lab, "How to play") == 0) {
+    ui.screen = SCR_RULES;
+    draw_screen();
+    return;
+  }
+  persist_all();
+  CloseApp();
+}
+
+static void splash_finish(void) {
+  if (!ui.splash) return;
+  ui.splash = 0;
+  ClearTimer(splash_timer);
+  go_menu();
+}
+
+static void splash_timer(void) {
+  splash_finish();
+}
+
+static int handle_key(int key) {
+  if (key == KEY_HOME) {
+    persist_all();
+    CloseApp();
+    return 1;
+  }
+  if (ui.screen == SCR_SPLASH) {
+    splash_finish();
+    return 1;
+  }
+  if (ui.screen == SCR_MENU) {
+    if (key == KEY_UP || key == KEY_PREV || key == KEY_PREV2) {
+      if (ui.menu_sel > 0) ui.menu_sel--;
+      draw_menu();
+      return 1;
+    }
+    if (key == KEY_DOWN || key == KEY_NEXT || key == KEY_NEXT2) {
+      if (ui.menu_sel + 1 < ui.n_menu) ui.menu_sel++;
+      draw_menu();
+      return 1;
+    }
+    if (key == KEY_OK || key == KEY_MENU) {
+      activate_menu(ui.menu_sel);
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_DIFF) {
+    if (key == KEY_UP || key == KEY_PREV || key == KEY_PREV2) {
+      if (ui.diff_sel > 0) ui.diff_sel--;
+      draw_diff();
+      return 1;
+    }
+    if (key == KEY_DOWN || key == KEY_NEXT || key == KEY_NEXT2) {
+      if (ui.diff_sel + 1 < N_DIFF) ui.diff_sel++;
+      draw_diff();
+      return 1;
+    }
+    if (key == KEY_OK) {
+      start_new(MODE_AI, ui.diff_sel);
+      return 1;
+    }
+    if (key == KEY_BACK) {
+      go_menu();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_PLAY) {
+    if (key == KEY_BACK || key == KEY_MENU) {
+      ui.screen = SCR_PAUSE;
+      draw_screen();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_PAUSE) {
+    if (key == KEY_BACK || key == KEY_OK) {
+      ui.screen = SCR_PLAY;
+      draw_play();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_SCORES) {
+    if (key == KEY_LEFT || key == KEY_PREV || key == KEY_PREV2) {
+      ui.score_tab = (ui.score_tab + N_DIFF - 1) % N_DIFF;
+      draw_scores();
+      return 1;
+    }
+    if (key == KEY_RIGHT || key == KEY_NEXT || key == KEY_NEXT2) {
+      ui.score_tab = (ui.score_tab + 1) % N_DIFF;
+      draw_scores();
+      return 1;
+    }
+    if (key == KEY_BACK) {
+      go_menu();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_OVER || ui.screen == SCR_STATS || ui.screen == SCR_RULES) {
+    if (key == KEY_BACK) {
+      go_menu();
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int handle_pointer_up(int x, int y) {
+  int i;
+  if (ui.screen == SCR_SPLASH) {
+    splash_finish();
+    return 1;
+  }
+  if (ui.screen == SCR_MENU) {
+    layout_menu();
+    for (i = 0; i < ui.n_menu; i++) {
+      if (hit(&ui.menu_btn[i], x, y)) {
+        ui.menu_sel = i;
+        activate_menu(i);
+        return 1;
+      }
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_DIFF) {
+    for (i = 0; i < N_DIFF; i++) {
+      if (hit(&ui.diff_btn[i], x, y)) {
+        ui.diff_sel = i;
+        start_new(MODE_AI, i);
+        return 1;
+      }
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_PLAY) {
+    play_tap(x, y);
+    return 1;
+  }
+  if (ui.screen == SCR_PAUSE) {
+    if (hit(&ui.pause_btn[0], x, y)) {
+      ui.screen = SCR_PLAY;
+      draw_play();
+    } else if (hit(&ui.pause_btn[1], x, y)) do_undo();
+    else if (hit(&ui.pause_btn[2], x, y)) do_hint();
+    else if (hit(&ui.pause_btn[3], x, y)) try_resign();
+    else if (hit(&ui.pause_btn[4], x, y)) {
+      persist_all();
+      go_menu();
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_OVER) {
+    if (hit(&ui.over_btn[0], x, y)) {
+      if (ui.game.mode == MODE_HOTSEAT) start_new(MODE_HOTSEAT, ui.game.difficulty);
+      else start_new(MODE_AI, ui.game.difficulty);
+    } else if (hit(&ui.over_btn[1], x, y)) {
+      ui.screen = SCR_SCORES;
+      ui.score_tab = ui.game.difficulty;
+      draw_screen();
+    } else if (hit(&ui.over_btn[2], x, y)) go_menu();
+    return 1;
+  }
+  if (ui.screen == SCR_SCORES) {
+    if (x < ui.sw / 3) {
+      ui.score_tab = (ui.score_tab + N_DIFF - 1) % N_DIFF;
+      draw_scores();
+    } else if (x > 2 * ui.sw / 3) {
+      ui.score_tab = (ui.score_tab + 1) % N_DIFF;
+      draw_scores();
+    } else {
+      go_menu();
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_STATS || ui.screen == SCR_RULES) {
+    go_menu();
+    return 1;
+  }
+  return 0;
+}
+
+static int main_handler(int type, int par1, int par2) {
+  if (type == EVT_INIT) {
+    memset(&ui, 0, sizeof(ui));
+    ui.sw = ScreenWidth();
+    ui.sh = ScreenHeight();
+    ui.sel_r = ui.sel_c = -1;
+    SetOrientation(0);
+    ui.font_title = OpenFont(DEFAULTFONTB, FONT_TITLE, 1);
+    if (!ui.font_title) ui.font_title = OpenFont(DEFAULTFONT, FONT_TITLE, 1);
+    ui.font_ui = OpenFont(DEFAULTFONT, FONT_UI, 1);
+    ui.font_small = OpenFont(DEFAULTFONT, FONT_SMALL, 1);
+    ui.font_piece = OpenFont(DEFAULTFONTB, FONT_PIECE, 1);
+    game_load_meta(&ui.game, meta_path());
+    ui.has_save = file_exists(save_path());
+    ui.diff_sel = ui.game.difficulty;
+    SetPanelType(0);
+    if (!ui.font_ui) {
+      Message(ICON_ERROR, APP_DISPLAY_NAME, "Could not open fonts", 4000);
+      go_menu();
+    } else {
+      ui.splash = 1;
+      ui.screen = SCR_SPLASH;
+      draw_splash();
+      SetWeakTimer(SPLASH_TIMER_NAME, splash_timer, SPLASH_MS);
+      SetHardTimer(SPLASH_TIMER_NAME "_h", splash_timer, SPLASH_MS);
+    }
+    return 0;
+  }
+
+  if (type == EVT_SHOW) {
+    draw_screen();
+    return 0;
+  }
+
+  if (type == EVT_ORIENTATION) {
+    ui.sw = ScreenWidth();
+    ui.sh = ScreenHeight();
+    draw_screen();
+    return 0;
+  }
+
+  if (type == EVT_KEYPRESS) {
+    handle_key(par1);
+    return 0;
+  }
+
+  if (type == EVT_POINTERUP) {
+    handle_pointer_up(par1, par2);
+    return 0;
+  }
+
+  if (type == EVT_EXIT) {
+    persist_all();
+    return 0;
+  }
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  (void)argc;
+  (void)argv;
+  InkViewMain(main_handler);
+  return 0;
+}
