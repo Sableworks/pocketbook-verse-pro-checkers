@@ -53,10 +53,15 @@ int board_material(const Board *b, int side);
 int board_generate(const Board *b, int side, Move *out, int max);
 int board_has_capture(const Board *b, int side);
 int board_apply(Board *b, const Move *m); /* 1 if this move crowned */
+int board_move_legal(const Board *b, int side, const Move *m);
+unsigned board_hash(const Board *b, int side);
 
 int move_equal(const Move *a, const Move *b);
 int move_starts(const Move *m, int r, int c);
 int move_lands(const Move *m, int r, int c); /* final square */
 int move_next_from(const Move *m, int from_r, int from_c, int *nr, int *nc);
+int move_square_at(const Move *m, int i, int *r, int *c);
+void square_name(int r, int c, char out[3]);
+void move_format(const Move *m, char *buf, int n);
 
 #endif

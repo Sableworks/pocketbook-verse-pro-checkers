@@ -140,9 +140,9 @@ static int test_ai_legal(void) {
   Move m;
   unsigned rng = 7;
   board_setup(&b);
-  expect(ai_choose(&b, SIDE_RED, DIFF_EASY, &rng, &m), "easy pick");
+  expect(ai_choose(&b, SIDE_RED, DIFF_EASY, 0, &rng, &m), "easy pick");
   expect(m.len >= 2, "easy move");
-  expect(ai_choose(&b, SIDE_RED, DIFF_EXPERT, &rng, &m), "expert pick");
+  expect(ai_choose(&b, SIDE_RED, DIFF_EXPERT, 0, &rng, &m), "expert pick");
   expect(ai_score_mult(DIFF_EXPERT) == 4, "x4");
   expect(ai_eval(&b, SIDE_RED) == 0 || ai_eval(&b, SIDE_RED) != 999999, "eval runs");
   return 0;
@@ -221,6 +221,47 @@ static int test_undo(void) {
   expect(memcmp(&g.board, &start, sizeof(Board)) != 0, "moved");
   expect(game_undo(&g, 0), "undo");
   expect(memcmp(&g.board, &start, sizeof(Board)) == 0, "restored");
+  expect(g.captures_red == 0 && g.ply == 0, "undo meta");
+  return 0;
+}
+
+static int test_illegal_rejected(void) {
+  Game g;
+  Move bad;
+  memset(&g, 0, sizeof(g));
+  game_init(&g, MODE_AI, DIFF_EASY, SIDE_RED, 1);
+  memset(&bad, 0, sizeof(bad));
+  bad.len = 2;
+  bad.r[0] = 5;
+  bad.c[0] = 0;
+  bad.r[1] = 4;
+  bad.c[1] = 0; /* light square — illegal */
+  expect(!game_play(&g, &bad), "reject illegal");
+  expect(g.side == SIDE_RED, "side unchanged");
+  return 0;
+}
+
+static int test_undo_keeps_takes(void) {
+  Game g;
+  Move mv[MAX_MOVES];
+  int n;
+  memset(&g, 0, sizeof(g));
+  game_init(&g, MODE_AI, DIFF_EASY, SIDE_RED, 3);
+  board_clear(&g.board);
+  g.board.sq[4][3] = SQ_RED;
+  g.board.sq[3][4] = SQ_BLACK;
+  g.board.sq[0][1] = SQ_BLACK;
+  g.side = SIDE_RED;
+  g.hist_n = 0;
+  g.hash_n = 0;
+  game_push_hist(&g);
+  n = game_legal(&g, mv, MAX_MOVES);
+  expect(n == 1 && mv[0].captures == 1, "one capture");
+  game_play(&g, &mv[0]);
+  expect(g.captures_red == 1, "cap after");
+  expect(game_undo(&g, 0), "undo cap");
+  expect(g.captures_red == 0, "cap restored");
+  expect(g.board.sq[4][3] == SQ_RED, "piece back");
   return 0;
 }
 
@@ -237,6 +278,8 @@ int main(void) {
   test_capture_score();
   test_save_roundtrip();
   test_undo();
+  test_illegal_rejected();
+  test_undo_keeps_takes();
   if (fails) {
     fprintf(stderr, "%d test(s) failed\n", fails);
     return 1;

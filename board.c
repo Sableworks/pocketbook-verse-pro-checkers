@@ -1,5 +1,6 @@
 #include "board.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static const int DR[4] = {-1, -1, 1, 1};
@@ -266,4 +267,63 @@ int move_next_from(const Move *m, int from_r, int from_c, int *nr, int *nc) {
     }
   }
   return 0;
+}
+
+int move_square_at(const Move *m, int i, int *r, int *c) {
+  if (!m || i < 0 || i >= m->len) return 0;
+  if (r) *r = m->r[i];
+  if (c) *c = m->c[i];
+  return 1;
+}
+
+int board_move_legal(const Board *b, int side, const Move *m) {
+  Move mv[MAX_MOVES];
+  int n, i;
+  if (!b || !m) return 0;
+  n = board_generate(b, side, mv, MAX_MOVES);
+  for (i = 0; i < n; i++) {
+    if (move_equal(&mv[i], m)) return 1;
+  }
+  return 0;
+}
+
+unsigned board_hash(const Board *b, int side) {
+  unsigned h = 2166136261u ^ (unsigned)(side * 16777619u);
+  int r, c;
+  if (!b) return h;
+  for (r = 0; r < BOARD_N; r++) {
+    for (c = 0; c < BOARD_N; c++) {
+      h ^= (unsigned)b->sq[r][c] + (unsigned)(r * 8 + c) * 17u;
+      h *= 16777619u;
+    }
+  }
+  return h;
+}
+
+void square_name(int r, int c, char out[3]) {
+  if (!out) return;
+  out[0] = (char)('a' + c);
+  out[1] = (char)('8' - r);
+  out[2] = '\0';
+}
+
+void move_format(const Move *m, char *buf, int n) {
+  char a[3], b[3];
+  int i;
+  if (!buf || n <= 0) return;
+  buf[0] = '\0';
+  if (!m || m->len < 2) return;
+  square_name(m->r[0], m->c[0], a);
+  if (m->captures > 0) {
+    snprintf(buf, (size_t)n, "%s", a);
+    for (i = 1; i < m->len; i++) {
+      char tmp[48];
+      square_name(m->r[i], m->c[i], b);
+      snprintf(tmp, sizeof(tmp), "%sx%s", buf, b);
+      snprintf(buf, (size_t)n, "%s", tmp);
+    }
+  } else {
+    square_name(m->r[1], m->c[1], b);
+    snprintf(buf, (size_t)n, "%s-%s", a, b);
+  }
 }

@@ -5,8 +5,10 @@
 #include "board.h"
 
 #define N_SCORES 10
-#define HIST_MAX 48
+#define HIST_MAX 32
+#define HASH_MAX 128
 #define IDLE_DRAW_PLIES 80
+#define LATE_DRAW_PLIES 16
 
 enum {
   MODE_AI = 0,
@@ -30,6 +32,20 @@ typedef struct {
 typedef struct {
   Board board;
   int side;
+  long score;
+  int ply;
+  int idle_plies;
+  int captures_red;
+  int captures_black;
+  int crowns_red;
+  int crowns_black;
+  int hints_used;
+  int hash_n;
+} HistFrame;
+
+typedef struct {
+  Board board;
+  int side;
   int mode;
   int difficulty;
   int status;
@@ -44,10 +60,14 @@ typedef struct {
   int undos_used;
   int player_side;
   unsigned rng;
-  Board hist_board[HIST_MAX];
-  int hist_side[HIST_MAX];
-  long hist_score[HIST_MAX];
+  long last_award;
+  long pts_bonus;
+  char last_note[48];
+  int seen_tip;
+  HistFrame hist[HIST_MAX];
   int hist_n;
+  unsigned hashes[HASH_MAX];
+  int hash_n;
   ScoreEntry scores[N_DIFF][N_SCORES];
   int score_n[N_DIFF];
   int stat_w[N_DIFF];
@@ -60,12 +80,14 @@ void game_push_hist(Game *g);
 int game_undo(Game *g, int vs_ai);
 
 int game_legal(const Game *g, Move *out, int max);
-int game_play(Game *g, const Move *m); /* applies, scores, switches side, checks end */
+int game_play(Game *g, const Move *m);
 int game_over(const Game *g);
 
 long game_award_move(Game *g, const Move *m, int crowned, int mover);
+void game_charge_hint(Game *g);
 void game_finish_score(Game *g);
 void game_add_highscore(Game *g, long when);
+void game_clear_stats(Game *g);
 
 int game_player_won(const Game *g);
 int game_is_draw(const Game *g);

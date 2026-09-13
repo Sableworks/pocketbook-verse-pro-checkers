@@ -3,9 +3,11 @@
 #include <string.h>
 
 #define INF 100000
-#define NODE_CAP 90000
+#define NODE_CAP 120000
 
 static int g_nodes;
+static int g_qmax;
+static int g_use_mob;
 
 static unsigned next_rng(unsigned *rng) {
   unsigned x = *rng;
@@ -31,7 +33,7 @@ const char *ai_diff_name(int diff) {
 }
 
 int ai_diff_depth(int diff) {
-  if (diff == DIFF_EASY) return 2;
+  if (diff == DIFF_EASY) return 1;
   if (diff == DIFF_MEDIUM) return 3;
   if (diff == DIFF_HARD) return 5;
   if (diff == DIFF_EXPERT) return 7;
@@ -39,10 +41,16 @@ int ai_diff_depth(int diff) {
 }
 
 int ai_diff_jitter(int diff) {
-  if (diff == DIFF_EASY) return 45;
-  if (diff == DIFF_MEDIUM) return 18;
-  if (diff == DIFF_HARD) return 4;
+  if (diff == DIFF_EASY) return 75;
+  if (diff == DIFF_MEDIUM) return 22;
+  if (diff == DIFF_HARD) return 5;
   return 0;
+}
+
+int ai_diff_qdepth(int diff) {
+  if (diff <= DIFF_MEDIUM) return 0;
+  if (diff == DIFF_HARD) return 4;
+  return 6;
 }
 
 int ai_score_mult(int diff) {
@@ -70,17 +78,17 @@ int ai_eval(const Board *b, int side) {
       int p = b->sq[r][c];
       if (p == SQ_RED) {
         s += 100 + 10 * (7 - r) + center_bonus(r, c);
-        if (r >= 6) s += 8; /* back rank */
+        if (r >= 6) s += 8;
         red_n++;
       } else if (p == SQ_RED_KING) {
-        s += 175 + center_bonus(r, c) * 2;
+        s += 180 + center_bonus(r, c) * 2;
         red_n++;
       } else if (p == SQ_BLACK) {
         s -= 100 + 10 * r + center_bonus(r, c);
         if (r <= 1) s -= 8;
         blk_n++;
       } else if (p == SQ_BLACK_KING) {
-        s -= 175 + center_bonus(r, c) * 2;
+        s -= 180 + center_bonus(r, c) * 2;
         blk_n++;
       }
     }
@@ -89,34 +97,64 @@ int ai_eval(const Board *b, int side) {
   if (red_n == 0) s -= 8000;
   if (blk_n == 0) s += 8000;
 
-  red_m = board_generate(b, SIDE_RED, buf, MAX_MOVES);
-  blk_m = board_generate(b, SIDE_BLACK, buf, MAX_MOVES);
-  s += 4 * (red_m - blk_m);
-  if (red_n == 0 || red_m == 0) s -= 4000;
-  if (blk_n == 0 || blk_m == 0) s += 4000;
+  if (g_use_mob) {
+    red_m = board_generate(b, SIDE_RED, buf, MAX_MOVES);
+    blk_m = board_generate(b, SIDE_BLACK, buf, MAX_MOVES);
+    s += 4 * (red_m - blk_m);
+    if (red_n == 0 || red_m == 0) s -= 4000;
+    if (blk_n == 0 || blk_m == 0) s += 4000;
+  } else {
+    if (red_n == 0) s -= 4000;
+    if (blk_n == 0) s += 4000;
+  }
 
   return side == SIDE_RED ? s : -s;
 }
 
-static int negamax(const Board *b, int side, int depth, int alpha, int beta, int ply) {
+static void sort_captures_first(Move *mv, int n) {
+  int i, j;
+  for (i = 1; i < n; i++) {
+    Move key = mv[i];
+    j = i - 1;
+    while (j >= 0 && mv[j].captures < key.captures) {
+      mv[j + 1] = mv[j];
+      j--;
+    }
+    mv[j + 1] = key;
+  }
+}
+
+static int negamax(const Board *b, int side, int depth, int qply,
+                   int alpha, int beta, int ply) {
   Move mv[MAX_MOVES];
-  int n, i, best;
+  int n, i, best, in_q;
   if (++g_nodes > NODE_CAP) return ai_eval(b, side);
+
   n = board_generate(b, side, mv, MAX_MOVES);
   if (n == 0) return -9000 + ply;
-  if (depth <= 0) return ai_eval(b, side);
+
+  in_q = (depth <= 0);
+  if (in_q) {
+    if (qply >= g_qmax || mv[0].captures == 0) return ai_eval(b, side);
+  }
+
+  sort_captures_first(mv, n);
   best = -INF;
   for (i = 0; i < n; i++) {
     Board nb;
-    int v;
+    int v, nd, nq;
+    if (in_q && mv[i].captures == 0) continue;
     board_copy(&nb, b);
     board_apply(&nb, &mv[i]);
-    v = -negamax(&nb, 1 - side, depth - 1, -beta, -alpha, ply + 1);
+    nd = in_q ? 0 : depth - 1;
+    nq = in_q ? qply + 1 : 0;
+    v = -negamax(&nb, 1 - side, nd, nq, -beta, -alpha, ply + 1);
     if (v > best) best = v;
     if (v > alpha) alpha = v;
     if (alpha >= beta) break;
     if (g_nodes > NODE_CAP) break;
   }
+  if (best == -INF) return ai_eval(b, side);
   return best;
 }
 
@@ -128,16 +166,17 @@ static void score_moves(const Board *b, int side, int depth,
     Board nb;
     board_copy(&nb, b);
     board_apply(&nb, &mv[i]);
-    score[i] = -negamax(&nb, 1 - side, depth - 1, -INF, INF, 1);
+    score[i] = -negamax(&nb, 1 - side, depth - 1, 0, -INF, INF, 1);
   }
 }
 
-int ai_choose(const Board *b, int side, int diff, unsigned *rng, Move *out) {
+int ai_choose(const Board *b, int side, int diff, int ply, unsigned *rng, Move *out) {
   Move mv[MAX_MOVES];
   int score[MAX_MOVES];
   int n, i, best, bi, depth, jitter;
   unsigned local = rng ? *rng : 1u;
 
+  (void)ply;
   if (diff < 0 || diff >= N_DIFF) diff = DIFF_MEDIUM;
   n = board_generate(b, side, mv, MAX_MOVES);
   if (n <= 0) return 0;
@@ -148,6 +187,9 @@ int ai_choose(const Board *b, int side, int diff, unsigned *rng, Move *out) {
 
   depth = ai_diff_depth(diff);
   jitter = ai_diff_jitter(diff);
+  g_qmax = ai_diff_qdepth(diff);
+  g_use_mob = (diff >= DIFF_HARD);
+  sort_captures_first(mv, n);
   score_moves(b, side, depth, mv, n, score);
 
   best = -INF;
@@ -162,12 +204,17 @@ int ai_choose(const Board *b, int side, int diff, unsigned *rng, Move *out) {
   if (jitter > 0 && rng_n(&local, 100) < jitter) {
     int pool[MAX_MOVES];
     int pn = 0;
-    int floor = best - (diff == DIFF_EASY ? 80 : 25);
-    for (i = 0; i < n; i++) {
-      if (score[i] >= floor) pool[pn++] = i;
+    int floor;
+    if (diff == DIFF_EASY) {
+      /* Often any legal move — Easy should feel clearly weaker. */
+      for (i = 0; i < n; i++) pool[pn++] = i;
+    } else {
+      floor = best - (diff == DIFF_MEDIUM ? 40 : 18);
+      for (i = 0; i < n; i++) {
+        if (score[i] >= floor) pool[pn++] = i;
+      }
     }
     if (pn > 0) bi = pool[rng_n(&local, pn)];
-    else bi = rng_n(&local, n);
   }
 
   if (rng) *rng = local;

@@ -11,12 +11,13 @@ Made by Mateusz Blumensztajn ([Sableworks](https://github.com/Sableworks)).
 ## Features
 
 - Full 8×8 English checkers: mandatory jumps, multi-jumps, kings (no flying kings)
-- Four computer levels: **Easy**, **Medium**, **Hard**, **Expert** (deeper search, fewer mistakes, higher score multiplier)
-- Two-player hotseat (the board flips for Black)
+- Four computer levels: **Easy**, **Medium**, **Hard**, **Expert** (Hard/Expert follow forced exchanges; Easy is clearly weaker)
+- Play as Red or Black; two-player hotseat (the board flips so the side to move is at the bottom)
+- Last-move highlight, must-jump prompt, and the final board on the result screen
 - Score: captures, king captures, crowning, multi-jump bonus, win bonus; ×1–×4 by difficulty
-- High scores per level and win / loss / draw statistics
-- Undo, hint, resign, continue a saved game
-- Touch-first layout for Kaleido 3; hardware **◄ / ►** move the menus, **Home** exits
+- High scores per level, statistics, and a reset
+- Undo restores the full position; hint is free until you play it
+- Hardware **◄ / ►** cycle pieces in play and step menus; **Home** exits
 
 ## Install on device
 
@@ -30,7 +31,9 @@ Saves and scores live in `/mnt/ext1/.checkers_save.ini` and `/mnt/ext1/.checkers
 
 ## Rules (short)
 
-You play **Red** from the bottom and move first. Men move diagonally forward. Kings move one square in any diagonal. If a jump exists you must take one — any legal jump is allowed. A man that reaches the last rank becomes a king and **stops**. Forty idle plies (no capture or crown) is a draw.
+You may play **Red** (moves first) or **Black**. Your side sits at the bottom. Men move diagonally forward. Kings move one square in any diagonal. If a jump exists you must take one — tap each landing to choose the path. A man that reaches the last rank becomes a king and **stops**.
+
+A game is a draw after 40 quiet moves each, if the same position appears three times, or in a short all-king ending with no progress.
 
 | Action | Points (before difficulty) |
 | --- | --- |
@@ -40,7 +43,7 @@ You play **Red** from the bottom and move first. Men move diagonally forward. Ki
 | Crowning | 50 |
 | Win | 300 + leftover pieces |
 | Draw | 80 |
-| Hint / Undo | −20 / −10 |
+| Hint / Undo | −20 (only if you play the hint) / −10 |
 
 Multipliers: Easy ×1, Medium ×2, Hard ×3, Expert ×4.
 
