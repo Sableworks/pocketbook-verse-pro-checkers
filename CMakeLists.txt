@@ -41,6 +41,7 @@ add_executable(checkers.app
   board.c
   ai.c
   game.c
+  learn.c
 )
 
 target_link_libraries(checkers.app

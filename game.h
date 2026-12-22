@@ -12,8 +12,11 @@
 
 enum {
   MODE_AI = 0,
-  MODE_HOTSEAT = 1
+  MODE_HOTSEAT = 1,
+  MODE_LEARN = 2
 };
+
+#define MOVELOG_MAX 96
 
 enum {
   ST_PLAYING = 0,
@@ -64,6 +67,12 @@ typedef struct {
   long pts_bonus;
   char last_note[48];
   int seen_tip;
+  int coach_on;
+  int lesson_bits;
+  int puzzle_bits;
+  Move movelog[MOVELOG_MAX];
+  int movelog_n;
+  Board start_board;
   HistFrame hist[HIST_MAX];
   int hist_n;
   unsigned hashes[HASH_MAX];
@@ -76,6 +85,7 @@ typedef struct {
 } Game;
 
 void game_init(Game *g, int mode, int difficulty, int player_side, unsigned seed);
+void game_load_board(Game *g, const Board *b, int side);
 void game_push_hist(Game *g);
 int game_undo(Game *g, int vs_ai);
 

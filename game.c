@@ -6,23 +6,31 @@
 #include <time.h>
 
 static void keep_meta(Game *g, ScoreEntry scores[N_DIFF][N_SCORES], int score_n[N_DIFF],
-                      int w[N_DIFF], int l[N_DIFF], int d[N_DIFF], int *seen) {
+                      int w[N_DIFF], int l[N_DIFF], int d[N_DIFF], int *seen,
+                      int *coach, int *lessons, int *puzzles) {
   memcpy(scores, g->scores, sizeof(g->scores));
   memcpy(score_n, g->score_n, sizeof(g->score_n));
   memcpy(w, g->stat_w, sizeof(g->stat_w));
   memcpy(l, g->stat_l, sizeof(g->stat_l));
   memcpy(d, g->stat_d, sizeof(g->stat_d));
   if (seen) *seen = g->seen_tip;
+  if (coach) *coach = g->coach_on;
+  if (lessons) *lessons = g->lesson_bits;
+  if (puzzles) *puzzles = g->puzzle_bits;
 }
 
 static void restore_meta(Game *g, ScoreEntry scores[N_DIFF][N_SCORES], int score_n[N_DIFF],
-                         int w[N_DIFF], int l[N_DIFF], int d[N_DIFF], int seen) {
+                         int w[N_DIFF], int l[N_DIFF], int d[N_DIFF], int seen,
+                         int coach, int lessons, int puzzles) {
   memcpy(g->scores, scores, sizeof(g->scores));
   memcpy(g->score_n, score_n, sizeof(g->score_n));
   memcpy(g->stat_w, w, sizeof(g->stat_w));
   memcpy(g->stat_l, l, sizeof(g->stat_l));
   memcpy(g->stat_d, d, sizeof(g->stat_d));
   g->seen_tip = seen;
+  g->coach_on = coach;
+  g->lesson_bits = lessons;
+  g->puzzle_bits = puzzles;
 }
 
 static void record_hash(Game *g) {
@@ -49,13 +57,14 @@ static int hash_repeats(const Game *g) {
 
 void game_init(Game *g, int mode, int difficulty, int player_side, unsigned seed) {
   ScoreEntry scores[N_DIFF][N_SCORES];
-  int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF], seen = 0;
+  int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF];
+  int seen = 0, coach = 1, lessons = 0, puzzles = 0;
   if (!g) return;
-  keep_meta(g, scores, score_n, w, l, d, &seen);
+  keep_meta(g, scores, score_n, w, l, d, &seen, &coach, &lessons, &puzzles);
   memset(g, 0, sizeof(*g));
-  restore_meta(g, scores, score_n, w, l, d, seen);
+  restore_meta(g, scores, score_n, w, l, d, seen, coach, lessons, puzzles);
 
-  if (mode != MODE_HOTSEAT) mode = MODE_AI;
+  if (mode != MODE_HOTSEAT && mode != MODE_LEARN) mode = MODE_AI;
   if (difficulty < 0 || difficulty >= N_DIFF) difficulty = DIFF_MEDIUM;
   if (player_side != SIDE_BLACK) player_side = SIDE_RED;
 
@@ -67,6 +76,23 @@ void game_init(Game *g, int mode, int difficulty, int player_side, unsigned seed
   g->rng = seed ? seed : (unsigned)time(0);
   if (g->rng == 0) g->rng = 1;
   board_setup(&g->board);
+  g->start_board = g->board;
+  record_hash(g);
+  game_push_hist(g);
+}
+
+void game_load_board(Game *g, const Board *b, int side) {
+  if (!g || !b) return;
+  g->board = *b;
+  g->start_board = *b;
+  g->side = (side == SIDE_BLACK) ? SIDE_BLACK : SIDE_RED;
+  g->status = ST_PLAYING;
+  g->ply = 0;
+  g->idle_plies = 0;
+  g->hist_n = 0;
+  g->hash_n = 0;
+  g->movelog_n = 0;
+  g->last_note[0] = '\0';
   record_hash(g);
   game_push_hist(g);
 }
@@ -114,6 +140,8 @@ int game_undo(Game *g, int vs_ai) {
   if (g->hist_n <= steps) return 0;
   g->hist_n -= steps;
   restore_frame(g, &g->hist[g->hist_n - 1]);
+  if (g->movelog_n >= steps) g->movelog_n -= steps;
+  else g->movelog_n = 0;
   g->undos_used++;
   if (g->mode == MODE_AI) {
     if (g->score >= 10) g->score -= 10;
@@ -214,6 +242,7 @@ int game_play(Game *g, const Move *m) {
 
   g->last_award = 0;
   game_award_move(g, m, crowned, mover);
+  if (g->movelog_n < MOVELOG_MAX) g->movelog[g->movelog_n++] = *m;
   g->ply++;
   g->side = 1 - g->side;
   record_hash(g);
@@ -370,13 +399,14 @@ int game_load(Game *g, const char *path) {
   char line[200];
   int got = 0;
   ScoreEntry scores[N_DIFF][N_SCORES];
-  int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF], seen = 0;
+  int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF];
+  int seen = 0, coach = 1, lessons = 0, puzzles = 0;
   if (!g || !path) return 0;
   f = fopen(path, "r");
   if (!f) return 0;
-  keep_meta(g, scores, score_n, w, l, d, &seen);
+  keep_meta(g, scores, score_n, w, l, d, &seen, &coach, &lessons, &puzzles);
   memset(g, 0, sizeof(*g));
-  restore_meta(g, scores, score_n, w, l, d, seen);
+  restore_meta(g, scores, score_n, w, l, d, seen, coach, lessons, puzzles);
   g->player_side = SIDE_RED;
   g->difficulty = DIFF_MEDIUM;
   while (fgets(line, sizeof(line), f)) {
@@ -447,7 +477,7 @@ int game_load(Game *g, const char *path) {
   }
   fclose(f);
   if (!got) return 0;
-  if (g->mode != MODE_HOTSEAT) g->mode = MODE_AI;
+  if (g->mode != MODE_HOTSEAT && g->mode != MODE_LEARN) g->mode = MODE_AI;
   if (g->difficulty < 0 || g->difficulty >= N_DIFF) g->difficulty = DIFF_MEDIUM;
   if (g->side != SIDE_BLACK) g->side = SIDE_RED;
   if (g->player_side != SIDE_BLACK) g->player_side = SIDE_RED;
@@ -456,6 +486,7 @@ int game_load(Game *g, const char *path) {
     game_push_hist(g);
   }
   if (g->hash_n <= 0) record_hash(g);
+  board_setup(&g->start_board);
   return 1;
 }
 
@@ -469,6 +500,9 @@ int game_save_meta(const Game *g, const char *path) {
   fprintf(f, "lastdiff=%d\n", g->difficulty);
   fprintf(f, "lastside=%d\n", g->player_side);
   fprintf(f, "seen=%d\n", g->seen_tip);
+  fprintf(f, "coach=%d\n", g->coach_on);
+  fprintf(f, "lessons=%d\n", g->lesson_bits);
+  fprintf(f, "puzzles=%d\n", g->puzzle_bits);
   for (d = 0; d < N_DIFF; d++) {
     fprintf(f, "n%d=%d\n", d, g->score_n[d]);
     fprintf(f, "w%d=%d\n", d, g->stat_w[d]);
@@ -497,6 +531,7 @@ int game_load_meta(Game *g, const char *path) {
   memset(g->stat_w, 0, sizeof(g->stat_w));
   memset(g->stat_l, 0, sizeof(g->stat_l));
   memset(g->stat_d, 0, sizeof(g->stat_d));
+  g->coach_on = 1;
   while (fgets(line, sizeof(line), f)) {
     char *eq = strchr(line, '=');
     char *val;
@@ -511,6 +546,9 @@ int game_load_meta(Game *g, const char *path) {
     } else if (strcmp(line, "lastside") == 0) {
       g->player_side = (atoi(val) == SIDE_BLACK) ? SIDE_BLACK : SIDE_RED;
     } else if (strcmp(line, "seen") == 0) g->seen_tip = atoi(val) ? 1 : 0;
+    else if (strcmp(line, "coach") == 0) g->coach_on = atoi(val) ? 1 : 0;
+    else if (strcmp(line, "lessons") == 0) g->lesson_bits = atoi(val);
+    else if (strcmp(line, "puzzles") == 0) g->puzzle_bits = atoi(val);
     else if (line[0] == 'n' && line[1] >= '0' && line[1] < '0' + N_DIFF) {
       int d = line[1] - '0';
       g->score_n[d] = atoi(val);

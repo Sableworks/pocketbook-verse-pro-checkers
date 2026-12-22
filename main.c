@@ -1,5 +1,8 @@
 #include "inkview.h"
 #include "game.h"
+#include "learn.h"
+#include "sable_mark.h"
+#include "game_logo.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -13,7 +16,8 @@
 #define APP_CREDIT "made by Mateusz Blumensztajn (Sableworks)"
 #define SPLASH_TIMER_NAME "chk_splash"
 #define AI_TIMER_NAME "chk_ai"
-#define SPLASH_MS 700
+#define SPLASH_BRAND_MS 800
+#define SPLASH_GAME_MS 900
 
 #define SAVE_FILE FLASHDIR "/.checkers_save.ini"
 #define META_FILE FLASHDIR "/.checkers_scores.ini"
@@ -49,7 +53,11 @@ enum {
   SCR_OVER,
   SCR_SCORES,
   SCR_STATS,
-  SCR_RULES
+  SCR_RULES,
+  SCR_LEARN,
+  SCR_LEARN_LIST,
+  SCR_DRILL,
+  SCR_REVIEW
 };
 
 enum {
@@ -67,6 +75,7 @@ static struct {
   int sw, sh;
   int screen;
   int splash;
+  int splash_phase;
   int menu_sel;
   int diff_sel;
   int score_tab;
@@ -76,6 +85,7 @@ static struct {
   ifont *font_title;
   ifont *font_ui;
   ifont *font_small;
+  ifont *font_credit;
 
   Game game;
   Move legal[MAX_MOVES];
@@ -95,13 +105,29 @@ static struct {
 
   int bx, by, cell;
   Rect play_btn[N_PLAY_BTN];
-  Rect menu_btn[8];
+  Rect menu_btn[10];
   int n_menu;
   Rect diff_btn[N_DIFF];
   Rect color_btn[2];
-  Rect over_btn[4];
-  Rect pause_btn[5];
+  Rect over_btn[5];
+  Rect pause_btn[6];
   Rect stats_reset;
+  Rect learn_btn[5];
+  Rect list_btn[8];
+  int n_list;
+  Rect drill_btn[3];
+  Rect review_btn[3];
+
+  int drill_kind; /* 0 lesson, 1 puzzle */
+  int drill_i;
+  int drill_ok;
+  Board drill_start;
+  const LearnItem *drill;
+
+  ReviewItem review[REVIEW_MAX];
+  int review_n;
+  int review_i;
+  Board review_board;
 } ui;
 
 static void draw_screen(void);
@@ -157,7 +183,8 @@ static int file_exists(const char *path) {
 }
 
 static void persist_all(void) {
-  if (ui.game.status == ST_PLAYING) game_save(&ui.game, save_path());
+  if (ui.game.status == ST_PLAYING && ui.game.mode != MODE_LEARN)
+    game_save(&ui.game, save_path());
   game_save_meta(&ui.game, meta_path());
 }
 
@@ -176,12 +203,13 @@ static int piece_can_move(int r, int c) {
 static int human_turn(void) {
   if (ui.game.status != ST_PLAYING) return 0;
   if (ui.thinking) return 0;
-  if (ui.game.mode == MODE_HOTSEAT) return 1;
+  if (ui.game.mode == MODE_HOTSEAT || ui.game.mode == MODE_LEARN) return 1;
   return ui.game.side == ui.game.player_side;
 }
 
 static void update_flip(void) {
-  if (ui.game.mode == MODE_HOTSEAT) ui.flip = (ui.game.side == SIDE_BLACK);
+  if (ui.game.mode == MODE_LEARN) ui.flip = 0;
+  else if (ui.game.mode == MODE_HOTSEAT) ui.flip = (ui.game.side == SIDE_BLACK);
   else ui.flip = (ui.game.player_side == SIDE_BLACK);
 }
 
@@ -342,10 +370,14 @@ static void draw_hud(void) {
 
   if (ui.font_small) SetFont(ui.font_small, COL_HUD);
   if (ui.game.mode == MODE_AI) {
-    snprintf(line, sizeof(line), "%s  ·  %s  ·  ×%d",
+    snprintf(line, sizeof(line), "%s  ·  %s%s  ·  ×%d",
              game_status_text(&ui.game),
              ai_diff_name(ui.game.difficulty),
+             ui.game.coach_on ? "  ·  Coach" : "",
              ai_score_mult(ui.game.difficulty));
+  } else if (ui.game.mode == MODE_LEARN) {
+    snprintf(line, sizeof(line), "%s",
+             ui.drill ? ui.drill->title : "Learn");
   } else {
     snprintf(line, sizeof(line), "%s  ·  pass the device",
              game_status_text(&ui.game));
@@ -393,21 +425,55 @@ static void draw_play(void) {
   FullUpdate();
 }
 
+static struct {
+  unsigned short width, height, depth, scanline;
+  unsigned char data[SABLE_MARK_HEIGHT * SABLE_MARK_SCANLINE];
+} sable_mark;
+
+static struct {
+  unsigned short width, height, depth, scanline;
+  unsigned char data[GAME_LOGO_HEIGHT * GAME_LOGO_SCANLINE];
+} game_logo;
+
+static void init_splash_logos(void) {
+  sable_mark.width = SABLE_MARK_W;
+  sable_mark.height = SABLE_MARK_HEIGHT;
+  sable_mark.depth = SABLE_MARK_DEPTH;
+  sable_mark.scanline = SABLE_MARK_SCANLINE;
+  memcpy(sable_mark.data, sable_mark_data, sizeof(sable_mark_data));
+  game_logo.width = GAME_LOGO_W;
+  game_logo.height = GAME_LOGO_HEIGHT;
+  game_logo.depth = GAME_LOGO_DEPTH;
+  game_logo.scanline = GAME_LOGO_SCANLINE;
+  memcpy(game_logo.data, game_logo_data, sizeof(game_logo_data));
+}
+
+static void draw_centered_logo(const ibitmap *logo) {
+  int x = (ui.sw - logo->width) / 2;
+  int y = (ui.sh - logo->height) / 2;
+  DrawBitmap(x, y, logo);
+}
+
 static void draw_splash(void) {
   ClearScreen();
   SetPanelType(0);
   FillArea(0, 0, ui.sw, ui.sh, COL_BG);
-  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
-  DrawTextRect(20, ui.sh / 2 - 90, ui.sw - 40, 70, APP_DISPLAY_NAME,
-               ALIGN_CENTER | VALIGN_MIDDLE);
-  if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
-  DrawTextRect(24, ui.sh / 2, ui.sw - 48, 80, APP_CREDIT,
-               ALIGN_CENTER | VALIGN_TOP);
+  if (ui.splash_phase == 0) {
+    draw_centered_logo((const ibitmap *)&sable_mark);
+    if (ui.font_credit) {
+      int credit_w;
+      SetFont(ui.font_credit, DGRAY);
+      credit_w = StringWidth("made by Mateusz Blumensztajn");
+      DrawString((ui.sw - credit_w) / 2, ui.sh - 56, "made by Mateusz Blumensztajn");
+    }
+  } else {
+    draw_centered_logo((const ibitmap *)&game_logo);
+  }
   FullUpdate();
 }
 
 static void layout_menu(void) {
-  int n = ui.has_save ? 7 : 6;
+  int n = ui.has_save ? 8 : 7;
   int i, top, h, gap, w;
   ui.n_menu = n;
   w = ui.sw - 48;
@@ -430,6 +496,7 @@ static const char *menu_label(int i) {
   }
   if (i == k++) return "New game vs Computer";
   if (i == k++) return "Two players";
+  if (i == k++) return "Learn";
   if (i == k++) return "High scores";
   if (i == k++) return "Statistics";
   if (i == k++) return "How to play";
@@ -502,17 +569,25 @@ static void draw_diff(void) {
 }
 
 static void draw_pause(void) {
-  int i, w = ui.sw - 80, h = 72, gap = 12, top;
-  const char *labs[] = {"Resume", "Undo", "Hint", "Resign", "Main menu"};
+  int i, w = ui.sw - 80, h = 68, gap = 10, top;
+  char coach[32];
+  const char *labs[6];
+  snprintf(coach, sizeof(coach), "Coach: %s", ui.game.coach_on ? "On" : "Off");
+  labs[0] = "Resume";
+  labs[1] = "Undo";
+  labs[2] = "Hint";
+  labs[3] = coach;
+  labs[4] = "Resign";
+  labs[5] = "Main menu";
   ClearScreen();
   FillArea(0, 0, ui.sw, ui.sh, COL_BG);
   if (ui.font_title) SetFont(ui.font_title, COL_HUD);
-  DrawTextRect(20, 40, ui.sw - 40, 56, "Paused", ALIGN_CENTER | VALIGN_MIDDLE);
-  top = 140;
-  for (i = 0; i < 5; i++) {
+  DrawTextRect(20, 28, ui.sw - 40, 48, "Paused", ALIGN_CENTER | VALIGN_MIDDLE);
+  top = 96;
+  for (i = 0; i < 6; i++) {
     set_rect(&ui.pause_btn[i], 40, top + i * (h + gap), w, h);
     draw_btn(ui.pause_btn[i], labs[i], COL_BTN_INK,
-             i == 3 ? 0xE6B0AA : COL_BTN);
+             i == 4 ? 0xE6B0AA : COL_BTN);
   }
   FullUpdate();
 }
@@ -553,15 +628,17 @@ static void draw_over(void) {
   if (ui.font_small) SetFont(ui.font_small, COL_HUD);
   DrawTextRect(28, 64 + mini * 8 + 12, ui.sw - 56, 140, buf,
                ALIGN_CENTER | VALIGN_TOP);
-  top = ui.sh - 4 * (h + 10) - 16;
+  top = ui.sh - 5 * (h + 8) - 12;
   set_rect(&ui.over_btn[0], 24, top, w, h);
-  set_rect(&ui.over_btn[1], 24, top + h + 10, w, h);
-  set_rect(&ui.over_btn[2], 24, top + 2 * (h + 10), w, h);
-  set_rect(&ui.over_btn[3], 24, top + 3 * (h + 10), w, h);
+  set_rect(&ui.over_btn[1], 24, top + h + 8, w, h);
+  set_rect(&ui.over_btn[2], 24, top + 2 * (h + 8), w, h);
+  set_rect(&ui.over_btn[3], 24, top + 3 * (h + 8), w, h);
+  set_rect(&ui.over_btn[4], 24, top + 4 * (h + 8), w, h);
   draw_btn(ui.over_btn[0], "Play again", 0xFFFFFF, COL_HUD);
-  draw_btn(ui.over_btn[1], "Change level", COL_BTN_INK, COL_BTN);
-  draw_btn(ui.over_btn[2], "High scores", COL_BTN_INK, COL_BTN);
-  draw_btn(ui.over_btn[3], "Main menu", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.over_btn[1], "Review", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.over_btn[2], "Change level", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.over_btn[3], "High scores", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.over_btn[4], "Main menu", COL_BTN_INK, COL_BTN);
   FullUpdate();
 }
 
@@ -639,6 +716,7 @@ static void draw_rules(void) {
       "Draw: 40 quiet moves each, the same position three times, or a short "
       "king ending with no progress.\n\n"
       "Orange ring = you must jump. Blue squares = last move. "
+      "Learn has lessons, puzzles, and Coach. "
       "◄ ► cycle pieces. Home leaves the app.";
   ClearScreen();
   FillArea(0, 0, ui.sw, ui.sh, COL_BG);
@@ -647,6 +725,166 @@ static void draw_rules(void) {
                ALIGN_CENTER | VALIGN_MIDDLE);
   if (ui.font_small) SetFont(ui.font_small, COL_HUD);
   DrawTextRect(28, 68, ui.sw - 56, ui.sh - 100, text, ALIGN_LEFT | VALIGN_TOP);
+  FullUpdate();
+}
+
+static int bits_count(int bits, int n) {
+  int i, c = 0;
+  for (i = 0; i < n; i++) if (bits & (1 << i)) c++;
+  return c;
+}
+
+static void draw_learn(void) {
+  char lab[64];
+  int i, top = 150, h = 78, gap = 12, w = ui.sw - 48;
+  const char *base[] = {"Lessons", "Puzzles", "Coach", "How to play", "Back"};
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 28, ui.sw - 40, 50, "Learn", ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  DrawTextRect(24, 84, ui.sw - 48, 48,
+               "Short board tasks, then Coach in a real game.",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  for (i = 0; i < 5; i++) {
+    set_rect(&ui.learn_btn[i], 24, top + i * (h + gap), w, h);
+    if (i == 0)
+      snprintf(lab, sizeof(lab), "Lessons   %d / %d",
+               bits_count(ui.game.lesson_bits, N_LESSONS), N_LESSONS);
+    else if (i == 1)
+      snprintf(lab, sizeof(lab), "Puzzles   %d / %d",
+               bits_count(ui.game.puzzle_bits, N_PUZZLES), N_PUZZLES);
+    else if (i == 2)
+      snprintf(lab, sizeof(lab), "Coach in games: %s",
+               ui.game.coach_on ? "On" : "Off");
+    else
+      snprintf(lab, sizeof(lab), "%s", base[i]);
+    draw_btn(ui.learn_btn[i], lab, COL_BTN_INK, COL_BTN);
+  }
+  FullUpdate();
+}
+
+static void draw_learn_list(void) {
+  int i, n, top = 110, h, gap = 8, w = ui.sw - 48;
+  int bits = ui.drill_kind ? ui.game.puzzle_bits : ui.game.lesson_bits;
+  n = ui.drill_kind ? N_PUZZLES : N_LESSONS;
+  ui.n_list = n;
+  h = (ui.sh - top - 24) / n - gap;
+  if (h > 72) h = 72;
+  if (h < 52) h = 52;
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 20, ui.sw - 40, 44,
+               ui.drill_kind ? "Puzzles" : "Lessons",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  DrawTextRect(24, 68, ui.sw - 48, 32, "Tap a task. Back returns to Learn.",
+               ALIGN_CENTER | VALIGN_MIDDLE);
+  for (i = 0; i < n; i++) {
+    const LearnItem *it = ui.drill_kind ? learn_puzzle(i) : learn_lesson(i);
+    char lab[80];
+    set_rect(&ui.list_btn[i], 24, top + i * (h + gap), w, h);
+    snprintf(lab, sizeof(lab), "%s%s",
+             (bits & (1 << i)) ? "✓  " : "", it ? it->title : "");
+    draw_btn(ui.list_btn[i], lab, COL_BTN_INK,
+             (bits & (1 << i)) ? 0xCDE6D0 : COL_BTN);
+  }
+  FullUpdate();
+}
+
+static void layout_drill_board(void) {
+  int hud = 168;
+  int bar = 96;
+  int maxw = ui.sw - 20;
+  int maxh = ui.sh - hud - bar - 16;
+  int side = maxw < maxh ? maxw : maxh;
+  ui.cell = side / 8;
+  if (ui.cell < 40) ui.cell = 40;
+  side = ui.cell * 8;
+  ui.bx = (ui.sw - side) / 2;
+  ui.by = hud + (maxh - side) / 2;
+  if (ui.by < hud) ui.by = hud;
+}
+
+static void draw_drill(void) {
+  int gap = 12, w, y, h = 72;
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  layout_drill_board();
+  if (ui.font_ui) SetFont(ui.font_ui, COL_HUD);
+  DrawTextRect(16, 8, ui.sw - 32, 32,
+               ui.drill ? ui.drill->title : "Learn",
+               ALIGN_LEFT | VALIGN_MIDDLE);
+  if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+  DrawTextRect(16, 42, ui.sw - 32, 72,
+               ui.drill ? ui.drill->task : "",
+               ALIGN_LEFT | VALIGN_TOP);
+  if (ui.toast[0]) {
+    SetFont(ui.font_small, ui.drill_ok ? COL_DARK : COL_CAP);
+    DrawTextRect(16, 116, ui.sw - 32, 44, ui.toast, ALIGN_CENTER | VALIGN_MIDDLE);
+  }
+  draw_board_ex(ui.bx, ui.by, ui.cell, 1);
+  w = (ui.sw - 16 - 2 * gap) / 3;
+  y = ui.sh - 88;
+  set_rect(&ui.drill_btn[0], 8, y, w, h);
+  set_rect(&ui.drill_btn[1], 8 + w + gap, y, w, h);
+  set_rect(&ui.drill_btn[2], 8 + 2 * (w + gap), y, w, h);
+  draw_btn(ui.drill_btn[0], "Retry", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.drill_btn[1], ui.drill_ok ? "Next" : "Show", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.drill_btn[2], "Learn", 0xFFFFFF, COL_HUD);
+  FullUpdate();
+}
+
+static void review_show_ply(int ply) {
+  int i;
+  ui.review_board = ui.game.start_board;
+  ui.game.board = ui.review_board;
+  ui.last_on = 0;
+  ui.last_ncap = 0;
+  for (i = 0; i <= ply && i < ui.game.movelog_n; i++) {
+    const Move *m = &ui.game.movelog[i];
+    int k;
+    board_apply(&ui.game.board, m);
+    ui.last_r0 = m->r[0];
+    ui.last_c0 = m->c[0];
+    ui.last_r1 = m->r[m->len - 1];
+    ui.last_c1 = m->c[m->len - 1];
+    ui.last_on = 1;
+    ui.last_ncap = m->captures;
+    for (k = 0; k < m->captures && k < MAX_PATH; k++) {
+      ui.last_cr[k] = m->cap_r[k];
+      ui.last_cc[k] = m->cap_c[k];
+    }
+  }
+}
+
+static void draw_review(void) {
+  char line[96];
+  int mini, top, w, h = 68;
+  ClearScreen();
+  FillArea(0, 0, ui.sw, ui.sh, COL_BG);
+  if (ui.font_title) SetFont(ui.font_title, COL_HUD);
+  DrawTextRect(20, 12, ui.sw - 40, 40, "Review", ALIGN_CENTER | VALIGN_MIDDLE);
+  if (ui.review_n > 0) {
+    snprintf(line, sizeof(line), "Moment %d / %d   ·   move %d",
+             ui.review_i + 1, ui.review_n, ui.review[ui.review_i].ply + 1);
+    if (ui.font_small) SetFont(ui.font_small, COL_HUD);
+    DrawTextRect(20, 54, ui.sw - 40, 28, line, ALIGN_CENTER | VALIGN_MIDDLE);
+    DrawTextRect(24, 84, ui.sw - 48, 56, ui.review[ui.review_i].text,
+                 ALIGN_CENTER | VALIGN_TOP);
+  }
+  mini = (ui.sw - 80) / 8;
+  if (mini > 56) mini = 56;
+  draw_board_ex((ui.sw - mini * 8) / 2, 148, mini, 0);
+  top = ui.sh - 3 * (h + 10) - 16;
+  w = ui.sw - 48;
+  set_rect(&ui.review_btn[0], 24, top, w, h);
+  set_rect(&ui.review_btn[1], 24, top + h + 10, w, h);
+  set_rect(&ui.review_btn[2], 24, top + 2 * (h + 10), w, h);
+  draw_btn(ui.review_btn[0], "Previous", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.review_btn[1], "Next", COL_BTN_INK, COL_BTN);
+  draw_btn(ui.review_btn[2], "Back", 0xFFFFFF, COL_HUD);
   FullUpdate();
 }
 
@@ -661,6 +899,10 @@ static void draw_screen(void) {
     case SCR_SCORES: draw_scores(); break;
     case SCR_STATS: draw_stats(); break;
     case SCR_RULES: draw_rules(); break;
+    case SCR_LEARN: draw_learn(); break;
+    case SCR_LEARN_LIST: draw_learn_list(); break;
+    case SCR_DRILL: draw_drill(); break;
+    case SCR_REVIEW: draw_review(); break;
     default: draw_menu(); break;
   }
 }
@@ -680,6 +922,10 @@ static void finish_match(void) {
   if (ui.game.mode == MODE_AI) {
     game_add_highscore(&ui.game, (long)time(0));
   }
+  ui.review_n = review_collect(&ui.game.start_board, ui.game.player_side,
+                               ui.game.movelog, ui.game.movelog_n,
+                               ui.review, REVIEW_MAX);
+  ui.review_i = 0;
   remove(save_path());
   persist_all();
   ui.has_save = 0;
@@ -816,9 +1062,116 @@ static void do_hint(void) {
   HideHourglass();
   ui.hint_mv = m;
   ui.hint_on = 1;
-  set_toast("Hint shown — points drop only if you play it.");
+  if (ui.game.coach_on) {
+    char why[96];
+    coach_hint_text(&ui.game.board, ui.game.side, &m, why, (int)sizeof(why));
+    set_toast(why);
+  } else {
+    set_toast("Hint shown — points drop only if you play it.");
+  }
   if (ui.screen == SCR_PAUSE) ui.screen = SCR_PLAY;
   draw_play();
+}
+
+static void go_learn(void) {
+  ui.screen = SCR_LEARN;
+  draw_learn();
+}
+
+static void start_drill(int kind, int idx) {
+  const LearnItem *it = kind ? learn_puzzle(idx) : learn_lesson(idx);
+  if (!it) return;
+  ui.drill_kind = kind;
+  ui.drill_i = idx;
+  ui.drill = it;
+  ui.drill_ok = 0;
+  learn_load(&ui.drill_start, it);
+  game_init(&ui.game, MODE_LEARN, ui.game.difficulty, SIDE_RED, 1);
+  game_load_board(&ui.game, &ui.drill_start, SIDE_RED);
+  clear_sel();
+  ui.hint_on = ui.last_on = 0;
+  ui.last_ncap = 0;
+  set_toast("");
+  update_flip();
+  reload_legal();
+  ui.screen = SCR_DRILL;
+  draw_drill();
+}
+
+static void drill_retry(void) {
+  start_drill(ui.drill_kind, ui.drill_i);
+}
+
+static void drill_show(void) {
+  Move mv[MAX_MOVES];
+  Board after;
+  int n, i;
+  if (!ui.drill) return;
+  n = board_generate(&ui.drill_start, SIDE_RED, mv, MAX_MOVES);
+  for (i = 0; i < n; i++) {
+    board_copy(&after, &ui.drill_start);
+    board_apply(&after, &mv[i]);
+    if (learn_success(ui.drill, &ui.drill_start, SIDE_RED, &mv[i], &after)) {
+      ui.hint_mv = mv[i];
+      ui.hint_on = 1;
+      set_toast(ui.drill->hint);
+      draw_drill();
+      return;
+    }
+  }
+}
+
+static void drill_next(void) {
+  int n = ui.drill_kind ? N_PUZZLES : N_LESSONS;
+  if (ui.drill_i + 1 < n) start_drill(ui.drill_kind, ui.drill_i + 1);
+  else {
+    ui.screen = SCR_LEARN_LIST;
+    draw_learn_list();
+  }
+}
+
+static void drill_apply(const Move *m) {
+  Board before, after;
+  before = ui.game.board;
+  after = before;
+  board_apply(&after, m);
+  remember_move(m);
+  clear_sel();
+  ui.hint_on = 0;
+  if (learn_success(ui.drill, &before, SIDE_RED, m, &after)) {
+    ui.game.board = after;
+    ui.drill_ok = 1;
+    if (ui.drill_kind) ui.game.puzzle_bits |= (1 << ui.drill_i);
+    else ui.game.lesson_bits |= (1 << ui.drill_i);
+    persist_all();
+    set_toast("Good.");
+  } else {
+    ui.game.board = ui.drill_start;
+    reload_legal();
+    set_toast(ui.drill->fail);
+  }
+  reload_legal();
+  draw_drill();
+}
+
+static void restore_final_board(void) {
+  int i;
+  ui.game.board = ui.game.start_board;
+  for (i = 0; i < ui.game.movelog_n; i++)
+    board_apply(&ui.game.board, &ui.game.movelog[i]);
+}
+
+static void open_review(void) {
+  if (ui.review_n <= 0) {
+    ui.review_n = review_collect(&ui.game.start_board, ui.game.player_side,
+                                 ui.game.movelog, ui.game.movelog_n,
+                                 ui.review, REVIEW_MAX);
+  }
+  if (ui.review_n <= 0) return;
+  ui.review_i = 0;
+  review_show_ply(ui.review[0].ply);
+  ui.screen = SCR_REVIEW;
+  draw_review();
 }
 
 static void resign_cb(int button) {
@@ -858,6 +1211,63 @@ static int collect_hop(int dest_r, int dest_c, Move *out, int *nhits) {
   return hits;
 }
 
+static void drill_tap(int x, int y) {
+  int r, c, hits;
+  Move m;
+  int must;
+  if (hit(&ui.drill_btn[0], x, y)) {
+    drill_retry();
+    return;
+  }
+  if (hit(&ui.drill_btn[1], x, y)) {
+    if (ui.drill_ok) drill_next();
+    else drill_show();
+    return;
+  }
+  if (hit(&ui.drill_btn[2], x, y)) {
+    ui.screen = SCR_LEARN;
+    draw_learn();
+    return;
+  }
+  if (ui.drill_ok) return;
+  tap_to_sq(x, y, &r, &c);
+  if (r < 0) return;
+  must = board_has_capture(&ui.game.board, ui.game.side);
+  if (ui.sel_r >= 0) {
+    hits = collect_hop(r, c, &m, 0);
+    if (hits == 1) {
+      drill_apply(&m);
+      return;
+    }
+    if (hits > 1) {
+      ui.path_i++;
+      ui.cur_r = r;
+      ui.cur_c = c;
+      set_toast("Choose the next landing.");
+      draw_drill();
+      return;
+    }
+    if (r == ui.sel_r && c == ui.sel_c && ui.path_i == 0) {
+      clear_sel();
+      set_toast("");
+      draw_drill();
+      return;
+    }
+  }
+  if (piece_side(ui.game.board.sq[r][c]) == ui.game.side && piece_can_move(r, c)) {
+    ui.sel_r = ui.cur_r = r;
+    ui.sel_c = ui.cur_c = c;
+    ui.path_i = 0;
+    set_toast(must ? "Jump with this piece." : "");
+    draw_drill();
+    return;
+  }
+  if (must) {
+    set_toast("You must jump.");
+    draw_drill();
+  }
+}
+
 static void play_tap(int x, int y) {
   int r, c, hits;
   Move m;
@@ -883,7 +1293,14 @@ static void play_tap(int x, int y) {
   if (ui.sel_r >= 0) {
     hits = collect_hop(r, c, &m, 0);
     if (hits == 1) {
+      Board before = ui.game.board;
+      int mover = ui.game.side;
       apply_move(&m);
+      if (ui.screen == SCR_PLAY && ui.game.coach_on && ui.game.mode == MODE_AI) {
+        char note[96];
+        coach_after_move(&before, mover, &m, &ui.game.board, note, (int)sizeof(note));
+        if (note[0]) set_toast(note);
+      }
       after_human_move();
       return;
     }
@@ -978,6 +1395,10 @@ static void activate_menu(int i) {
     start_new(MODE_HOTSEAT, ui.game.difficulty, SIDE_RED);
     return;
   }
+  if (strcmp(lab, "Learn") == 0) {
+    go_learn();
+    return;
+  }
   if (strcmp(lab, "High scores") == 0) {
     ui.screen = SCR_SCORES;
     ui.score_tab = ui.game.difficulty;
@@ -1005,8 +1426,19 @@ static void splash_finish(void) {
   go_menu();
 }
 
-static void splash_timer(void) {
+static void splash_advance(void) {
+  if (!ui.splash) return;
+  if (ui.splash_phase == 0) {
+    ui.splash_phase = 1;
+    draw_splash();
+    SetHardTimer(SPLASH_TIMER_NAME, splash_timer, SPLASH_GAME_MS);
+    return;
+  }
   splash_finish();
+}
+
+static void splash_timer(void) {
+  splash_advance();
 }
 
 static int handle_key(int key) {
@@ -1063,6 +1495,53 @@ static int handle_key(int key) {
     }
     if (key == KEY_BACK) {
       go_menu();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_LEARN) {
+    if (key == KEY_BACK) {
+      go_menu();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_LEARN_LIST) {
+    if (key == KEY_BACK) {
+      go_learn();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_DRILL) {
+    if (key == KEY_BACK) {
+      ui.screen = SCR_LEARN_LIST;
+      draw_learn_list();
+      return 1;
+    }
+    if (key == KEY_OK && ui.drill_ok) {
+      drill_next();
+      return 1;
+    }
+    return 1;
+  }
+  if (ui.screen == SCR_REVIEW) {
+    if (key == KEY_BACK) {
+      restore_final_board();
+      ui.screen = SCR_OVER;
+      draw_over();
+      return 1;
+    }
+    if (key == KEY_PREV || key == KEY_LEFT || key == KEY_PREV2) {
+      if (ui.review_i > 0) ui.review_i--;
+      review_show_ply(ui.review[ui.review_i].ply);
+      draw_review();
+      return 1;
+    }
+    if (key == KEY_NEXT || key == KEY_RIGHT || key == KEY_NEXT2) {
+      if (ui.review_i + 1 < ui.review_n) ui.review_i++;
+      review_show_ply(ui.review[ui.review_i].ply);
+      draw_review();
       return 1;
     }
     return 1;
@@ -1158,14 +1637,68 @@ static int handle_pointer_up(int x, int y) {
     play_tap(x, y);
     return 1;
   }
+  if (ui.screen == SCR_DRILL) {
+    drill_tap(x, y);
+    return 1;
+  }
+  if (ui.screen == SCR_LEARN) {
+    if (hit(&ui.learn_btn[0], x, y)) {
+      ui.drill_kind = 0;
+      ui.screen = SCR_LEARN_LIST;
+      draw_learn_list();
+    } else if (hit(&ui.learn_btn[1], x, y)) {
+      ui.drill_kind = 1;
+      ui.screen = SCR_LEARN_LIST;
+      draw_learn_list();
+    } else if (hit(&ui.learn_btn[2], x, y)) {
+      ui.game.coach_on = !ui.game.coach_on;
+      persist_all();
+      draw_learn();
+    } else if (hit(&ui.learn_btn[3], x, y)) {
+      ui.screen = SCR_RULES;
+      draw_rules();
+    } else if (hit(&ui.learn_btn[4], x, y)) go_menu();
+    return 1;
+  }
+  if (ui.screen == SCR_LEARN_LIST) {
+    int i;
+    for (i = 0; i < ui.n_list; i++) {
+      if (hit(&ui.list_btn[i], x, y)) {
+        start_drill(ui.drill_kind, i);
+        return 1;
+      }
+    }
+    go_learn();
+    return 1;
+  }
+  if (ui.screen == SCR_REVIEW) {
+    if (hit(&ui.review_btn[0], x, y)) {
+      if (ui.review_i > 0) ui.review_i--;
+      review_show_ply(ui.review[ui.review_i].ply);
+      draw_review();
+    } else if (hit(&ui.review_btn[1], x, y)) {
+      if (ui.review_i + 1 < ui.review_n) ui.review_i++;
+      review_show_ply(ui.review[ui.review_i].ply);
+      draw_review();
+    } else {
+      restore_final_board();
+      ui.screen = SCR_OVER;
+      draw_over();
+    }
+    return 1;
+  }
   if (ui.screen == SCR_PAUSE) {
     if (hit(&ui.pause_btn[0], x, y)) {
       ui.screen = SCR_PLAY;
       draw_play();
     } else if (hit(&ui.pause_btn[1], x, y)) do_undo();
     else if (hit(&ui.pause_btn[2], x, y)) do_hint();
-    else if (hit(&ui.pause_btn[3], x, y)) try_resign();
-    else if (hit(&ui.pause_btn[4], x, y)) {
+    else if (hit(&ui.pause_btn[3], x, y)) {
+      ui.game.coach_on = !ui.game.coach_on;
+      persist_all();
+      draw_pause();
+    } else if (hit(&ui.pause_btn[4], x, y)) try_resign();
+    else if (hit(&ui.pause_btn[5], x, y)) {
       persist_all();
       go_menu();
     }
@@ -1175,15 +1708,17 @@ static int handle_pointer_up(int x, int y) {
     if (hit(&ui.over_btn[0], x, y)) {
       start_new(ui.game.mode, ui.game.difficulty, ui.game.player_side);
     } else if (hit(&ui.over_btn[1], x, y)) {
+      open_review();
+    } else if (hit(&ui.over_btn[2], x, y)) {
       ui.screen = SCR_DIFF;
       ui.diff_sel = ui.game.difficulty;
       ui.play_as = ui.game.player_side;
       draw_screen();
-    } else if (hit(&ui.over_btn[2], x, y)) {
+    } else if (hit(&ui.over_btn[3], x, y)) {
       ui.screen = SCR_SCORES;
       ui.score_tab = ui.game.difficulty;
       draw_screen();
-    } else if (hit(&ui.over_btn[3], x, y)) go_menu();
+    } else if (hit(&ui.over_btn[4], x, y)) go_menu();
     return 1;
   }
   if (ui.screen == SCR_SCORES) {
@@ -1226,22 +1761,22 @@ static int main_handler(int type, int par1, int par2) {
     if (!ui.font_title) ui.font_title = OpenFont(DEFAULTFONT, FONT_TITLE, 1);
     ui.font_ui = OpenFont(DEFAULTFONT, FONT_UI, 1);
     ui.font_small = OpenFont(DEFAULTFONT, FONT_SMALL, 1);
-    game_load_meta(&ui.game, meta_path());
+    ui.font_credit = OpenFont(DEFAULTFONT, 18, 1);
+    if (!game_load_meta(&ui.game, meta_path())) ui.game.coach_on = 1;
     ui.has_save = file_exists(save_path());
     ui.diff_sel = ui.game.difficulty;
     ui.play_as = ui.game.player_side == SIDE_BLACK ? SIDE_BLACK : SIDE_RED;
     SetPanelType(0);
+    init_splash_logos();
     if (!ui.font_ui) {
       Message(ICON_ERROR, APP_DISPLAY_NAME, "Could not open fonts", 4000);
       go_menu();
-    } else if (ui.game.seen_tip) {
-      go_menu();
     } else {
       ui.splash = 1;
+      ui.splash_phase = 0;
       ui.screen = SCR_SPLASH;
       draw_splash();
-      SetWeakTimer(SPLASH_TIMER_NAME, splash_timer, SPLASH_MS);
-      SetHardTimer(SPLASH_TIMER_NAME "_h", splash_timer, SPLASH_MS);
+      SetHardTimer(SPLASH_TIMER_NAME, splash_timer, SPLASH_BRAND_MS);
     }
     return 0;
   }

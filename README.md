@@ -23,6 +23,8 @@ Made by Mateusz Blumensztajn ([Sableworks](https://github.com/Sableworks)).
 - Score: captures, king captures, crowning, multi-jump bonus, win bonus; ×1–×4 by difficulty
 - High scores per level, statistics, and a reset
 - Undo restores the full position; hint is free until you play it
+- **Learn**: 8 lessons, 7 puzzles, and Coach comments in games vs the computer
+- After a game, **Review** steps through key moments
 - Hardware **◄ / ►** cycle pieces in play and step menus; **Home** exits
 
 ## Install on device
@@ -83,7 +85,7 @@ docker build --platform linux/amd64 --build-arg PB_DEVICE=verse -t pb-checkers-b
 Engine tests, no InkView SDK:
 
 ```bash
-cc -O2 -Wall -o tests/host_smoke board.c ai.c game.c tests/host_smoke.c && ./tests/host_smoke
+cc -O2 -Wall -o tests/host_smoke board.c ai.c game.c learn.c tests/host_smoke.c && ./tests/host_smoke
 ```
 
 ## Credits

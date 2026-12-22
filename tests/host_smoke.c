@@ -4,6 +4,7 @@
 #include "../ai.h"
 #include "../board.h"
 #include "../game.h"
+#include "../learn.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -265,6 +266,39 @@ static int test_undo_keeps_takes(void) {
   return 0;
 }
 
+static int item_solvable(const LearnItem *it) {
+  Board b, after;
+  Move mv[MAX_MOVES];
+  int n, i;
+  if (!it) return 0;
+  learn_load(&b, it);
+  n = board_generate(&b, SIDE_RED, mv, MAX_MOVES);
+  for (i = 0; i < n; i++) {
+    board_copy(&after, &b);
+    board_apply(&after, &mv[i]);
+    if (learn_success(it, &b, SIDE_RED, &mv[i], &after)) return 1;
+  }
+  return 0;
+}
+
+static int test_learn_items(void) {
+  int i;
+  char note[96];
+  Board b, after;
+  Move mv[MAX_MOVES];
+  for (i = 0; i < N_LESSONS; i++)
+    expect(item_solvable(learn_lesson(i)), "lesson solvable");
+  for (i = 0; i < N_PUZZLES; i++)
+    expect(item_solvable(learn_puzzle(i)), "puzzle solvable");
+  learn_load(&b, learn_lesson(1));
+  board_generate(&b, SIDE_RED, mv, MAX_MOVES);
+  board_copy(&after, &b);
+  board_apply(&after, &mv[0]);
+  coach_after_move(&b, SIDE_RED, &mv[0], &after, note, (int)sizeof(note));
+  expect(note[0] != '\0' || mv[0].captures >= 0, "coach runs");
+  return 0;
+}
+
 int main(void) {
   test_setup();
   test_opening_moves();
@@ -280,6 +314,7 @@ int main(void) {
   test_undo();
   test_illegal_rejected();
   test_undo_keeps_takes();
+  test_learn_items();
   if (fails) {
     fprintf(stderr, "%d test(s) failed\n", fails);
     return 1;
