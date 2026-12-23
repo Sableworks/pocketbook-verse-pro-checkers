@@ -16,7 +16,7 @@ enum {
   MODE_LEARN = 2
 };
 
-#define MOVELOG_MAX 96
+#define MOVELOG_MAX 256
 
 enum {
   ST_PLAYING = 0,

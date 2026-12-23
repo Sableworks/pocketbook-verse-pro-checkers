@@ -347,13 +347,78 @@ static void strip_nl(char *s) {
   while (L > 0 && (s[L - 1] == '\n' || s[L - 1] == '\r')) s[--L] = '\0';
 }
 
-int game_save(const Game *g, const char *path) {
+static int write_atomic(const char *path, int (*writer)(FILE *, const void *), const void *ctx) {
+  char tmp[260];
   FILE *f;
-  int r, c, i;
-  if (!g || !path) return 0;
-  f = fopen(path, "w");
+  if (!path || !writer) return 0;
+  if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) return 0;
+  f = fopen(tmp, "w");
   if (!f) return 0;
-  fprintf(f, "magic=CHK2\n");
+  if (!writer(f, ctx)) {
+    fclose(f);
+    remove(tmp);
+    return 0;
+  }
+  if (fclose(f) != 0) {
+    remove(tmp);
+    return 0;
+  }
+  remove(path);
+  if (rename(tmp, path) != 0) {
+    remove(tmp);
+    return 0;
+  }
+  return 1;
+}
+
+static void write_move_line(FILE *f, const char *key, int i, const Move *m) {
+  int k;
+  fprintf(f, "%s=%d,%d,%d,%d", key, i, m->len, m->captures, m->crowned);
+  for (k = 0; k < m->len && k < MAX_PATH; k++)
+    fprintf(f, ",%d,%d", m->r[k], m->c[k]);
+  for (k = 0; k < m->captures && k < MAX_PATH; k++)
+    fprintf(f, ",%d,%d,%d", m->cap_r[k], m->cap_c[k], m->cap_kind[k]);
+  fprintf(f, "\n");
+}
+
+static int parse_move_line(const char *val, int *idx, Move *m) {
+  const char *p = val;
+  int k, n = 0;
+  int nums[4 + MAX_PATH * 2 + (MAX_PATH - 1) * 3];
+  memset(m, 0, sizeof(*m));
+  while (*p && n < (int)(sizeof(nums) / sizeof(nums[0]))) {
+    char *end = 0;
+    nums[n++] = (int)strtol(p, &end, 10);
+    if (end == p) break;
+    p = end;
+    if (*p == ',') p++;
+  }
+  if (n < 4) return 0;
+  *idx = nums[0];
+  m->len = nums[1];
+  m->captures = nums[2];
+  m->crowned = nums[3];
+  if (m->len < 2 || m->len > MAX_PATH || m->captures < 0 || m->captures >= MAX_PATH)
+    return 0;
+  if (n < 4 + m->len * 2 + m->captures * 3) return 0;
+  for (k = 0; k < m->len; k++) {
+    m->r[k] = nums[4 + k * 2];
+    m->c[k] = nums[5 + k * 2];
+    if (!board_inb(m->r[k], m->c[k])) return 0;
+  }
+  for (k = 0; k < m->captures; k++) {
+    int base = 4 + m->len * 2 + k * 3;
+    m->cap_r[k] = nums[base];
+    m->cap_c[k] = nums[base + 1];
+    m->cap_kind[k] = nums[base + 2];
+  }
+  return 1;
+}
+
+static int write_save_file(FILE *f, const void *ctx) {
+  const Game *g = (const Game *)ctx;
+  int r, c, i;
+  fprintf(f, "magic=CHK3\n");
   fprintf(f, "mode=%d\n", g->mode);
   fprintf(f, "diff=%d\n", g->difficulty);
   fprintf(f, "side=%d\n", g->side);
@@ -390,13 +455,25 @@ int game_save(const Game *g, const char *path) {
       }
     }
   }
-  fclose(f);
+  for (r = 0; r < BOARD_N; r++) {
+    for (c = 0; c < BOARD_N; c++) {
+      fprintf(f, "t%d%d=%u\n", r, c, (unsigned)g->start_board.sq[r][c]);
+    }
+  }
+  fprintf(f, "mln=%d\n", g->movelog_n);
+  for (i = 0; i < g->movelog_n && i < MOVELOG_MAX; i++)
+    write_move_line(f, "ml", i, &g->movelog[i]);
   return 1;
+}
+
+int game_save(const Game *g, const char *path) {
+  if (!g || !path) return 0;
+  return write_atomic(path, write_save_file, g);
 }
 
 int game_load(Game *g, const char *path) {
   FILE *f;
-  char line[200];
+  char line[512];
   int got = 0;
   ScoreEntry scores[N_DIFF][N_SCORES];
   int score_n[N_DIFF], w[N_DIFF], l[N_DIFF], d[N_DIFF];
@@ -417,7 +494,8 @@ int game_load(Game *g, const char *path) {
     val = eq + 1;
     strip_nl(val);
     if (strcmp(line, "magic") == 0)
-      got = (strcmp(val, "CHK2") == 0 || strcmp(val, "CHK1") == 0);
+      got = (strcmp(val, "CHK3") == 0 || strcmp(val, "CHK2") == 0 ||
+             strcmp(val, "CHK1") == 0);
     else if (strcmp(line, "mode") == 0) g->mode = atoi(val);
     else if (strcmp(line, "diff") == 0) g->difficulty = atoi(val);
     else if (strcmp(line, "side") == 0) g->side = atoi(val);
@@ -448,8 +526,27 @@ int game_load(Game *g, const char *path) {
       if (g->hist_n > HIST_MAX) g->hist_n = HIST_MAX;
     } else if (line[0] == 's' && strlen(line) == 3 && line[1] >= '0' && line[1] <= '7') {
       int r = line[1] - '0', c = line[2] - '0';
-      if (r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N)
-        g->board.sq[r][c] = (unsigned char)atoi(val);
+      if (r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N) {
+        int v = atoi(val);
+        if (v < 0 || v > SQ_BLACK_KING) v = SQ_EMPTY;
+        g->board.sq[r][c] = (unsigned char)v;
+      }
+    } else if (line[0] == 't' && strlen(line) == 3 && line[1] >= '0' && line[1] <= '7') {
+      int r = line[1] - '0', c = line[2] - '0';
+      if (r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N) {
+        int v = atoi(val);
+        if (v < 0 || v > SQ_BLACK_KING) v = SQ_EMPTY;
+        g->start_board.sq[r][c] = (unsigned char)v;
+      }
+    } else if (strcmp(line, "mln") == 0) {
+      g->movelog_n = atoi(val);
+      if (g->movelog_n < 0) g->movelog_n = 0;
+      if (g->movelog_n > MOVELOG_MAX) g->movelog_n = MOVELOG_MAX;
+    } else if (strcmp(line, "ml") == 0) {
+      int i = 0;
+      Move parsed;
+      if (parse_move_line(val, &i, &parsed) && i >= 0 && i < MOVELOG_MAX)
+        g->movelog[i] = parsed;
     } else if (strcmp(line, "hf") == 0) {
       int i = 0, sd = 0, ply = 0, idle = 0, cr = 0, cb = 0, kr = 0, kb = 0, hn = 0, hsn = 0;
       long sc = 0;
@@ -471,8 +568,10 @@ int game_load(Game *g, const char *path) {
       int i = 0, r = 0, c = 0;
       unsigned v = 0;
       if (sscanf(val, "%d,%d,%d,%u", &i, &r, &c, &v) == 4 &&
-          i >= 0 && i < HIST_MAX && r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N)
+          i >= 0 && i < HIST_MAX && r >= 0 && r < BOARD_N && c >= 0 && c < BOARD_N) {
+        if (v > SQ_BLACK_KING) v = SQ_EMPTY;
         g->hist[i].board.sq[r][c] = (unsigned char)v;
+      }
     }
   }
   fclose(f);
@@ -486,16 +585,19 @@ int game_load(Game *g, const char *path) {
     game_push_hist(g);
   }
   if (g->hash_n <= 0) record_hash(g);
-  board_setup(&g->start_board);
+  {
+    int empty = 1, rr, cc;
+    for (rr = 0; rr < BOARD_N && empty; rr++)
+      for (cc = 0; cc < BOARD_N; cc++)
+        if (g->start_board.sq[rr][cc] != SQ_EMPTY) empty = 0;
+    if (empty) board_setup(&g->start_board);
+  }
   return 1;
 }
 
-int game_save_meta(const Game *g, const char *path) {
-  FILE *f;
+static int write_meta_file(FILE *f, const void *ctx) {
+  const Game *g = (const Game *)ctx;
   int d, i;
-  if (!g || !path) return 0;
-  f = fopen(path, "w");
-  if (!f) return 0;
   fprintf(f, "magic=CHKM1\n");
   fprintf(f, "lastdiff=%d\n", g->difficulty);
   fprintf(f, "lastside=%d\n", g->player_side);
@@ -515,8 +617,12 @@ int game_save_meta(const Game *g, const char *path) {
               g->scores[d][i].when);
     }
   }
-  fclose(f);
   return 1;
+}
+
+int game_save_meta(const Game *g, const char *path) {
+  if (!g || !path) return 0;
+  return write_atomic(path, write_meta_file, g);
 }
 
 int game_load_meta(Game *g, const char *path) {

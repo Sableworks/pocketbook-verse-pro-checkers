@@ -1,5 +1,5 @@
 /* Host smoke tests for the checkers engine (no InkView).
- *   cc -O2 -Wall -o tests/host_smoke board.c ai.c game.c tests/host_smoke.c && ./tests/host_smoke
+ *   cc -O2 -Wall -o tests/host_smoke board.c ai.c game.c learn.c tests/host_smoke.c && ./tests/host_smoke
  */
 #include "../ai.h"
 #include "../board.h"
@@ -144,6 +144,9 @@ static int test_ai_legal(void) {
   expect(ai_choose(&b, SIDE_RED, DIFF_EASY, 0, &rng, &m), "easy pick");
   expect(m.len >= 2, "easy move");
   expect(ai_choose(&b, SIDE_RED, DIFF_EXPERT, 0, &rng, &m), "expert pick");
+  expect(board_move_legal(&b, SIDE_RED, &m), "expert legal");
+  expect(ai_diff_qdepth(DIFF_MEDIUM) >= 2, "medium sees captures");
+  expect(ai_last_nodes() >= 0, "node count");
   expect(ai_score_mult(DIFF_EXPERT) == 4, "x4");
   expect(ai_eval(&b, SIDE_RED) == 0 || ai_eval(&b, SIDE_RED) != 999999, "eval runs");
   return 0;
@@ -187,11 +190,14 @@ static int test_capture_score(void) {
 
 static int test_save_roundtrip(void) {
   Game a, b;
+  Move mv[MAX_MOVES];
   const char *path = "tests/_smoke_save.ini";
   const char *meta = "tests/_smoke_meta.ini";
   memset(&a, 0, sizeof(a));
   memset(&b, 0, sizeof(b));
   game_init(&a, MODE_AI, DIFF_HARD, SIDE_RED, 99);
+  game_legal(&a, mv, MAX_MOVES);
+  game_play(&a, &mv[0]);
   a.score = 420;
   a.stat_w[DIFF_HARD] = 2;
   a.scores[DIFF_HARD][0].score = 900;
@@ -202,6 +208,14 @@ static int test_save_roundtrip(void) {
   expect(game_load(&b, path), "load");
   expect(b.score == 420, "score rt");
   expect(b.difficulty == DIFF_HARD, "diff rt");
+  expect(b.movelog_n == a.movelog_n, "movelog n rt");
+  expect(memcmp(&b.start_board, &a.start_board, sizeof(Board)) == 0, "start rt");
+  {
+    Board replay = b.start_board;
+    int i;
+    for (i = 0; i < b.movelog_n; i++) board_apply(&replay, &b.movelog[i]);
+    expect(memcmp(&replay, &b.board, sizeof(Board)) == 0, "review replay");
+  }
   expect(game_load_meta(&b, meta), "load meta");
   expect(b.stat_w[DIFF_HARD] == 2, "stat rt");
   expect(b.score_n[DIFF_HARD] == 1 && b.scores[DIFF_HARD][0].score == 900, "hs rt");
@@ -223,6 +237,7 @@ static int test_undo(void) {
   expect(game_undo(&g, 0), "undo");
   expect(memcmp(&g.board, &start, sizeof(Board)) == 0, "restored");
   expect(g.captures_red == 0 && g.ply == 0, "undo meta");
+  expect(g.movelog_n == 0, "undo movelog");
   return 0;
 }
 

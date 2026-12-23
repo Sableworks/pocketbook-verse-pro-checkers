@@ -207,7 +207,19 @@ void coach_after_move(const Board *before, int side, const Move *played,
     return;
   }
   if (board_has_capture(after, opp)) {
-    snprintf(out, (size_t)n, "They can jump now.");
+    int lr = played->r[played->len - 1], lc = played->c[played->len - 1];
+    Move omv[MAX_MOVES];
+    int on = board_generate(after, opp, omv, MAX_MOVES), k, hung = 0;
+    for (k = 0; k < on; k++) {
+      int c;
+      for (c = 0; c < omv[k].captures; c++) {
+        if (omv[k].cap_r[c] == lr && omv[k].cap_c[c] == lc) hung = 1;
+      }
+    }
+    if (hung)
+      snprintf(out, (size_t)n, "That piece can be jumped next.");
+    else
+      snprintf(out, (size_t)n, "They can jump now.");
     return;
   }
   if (played->crowned) {
@@ -264,7 +276,8 @@ int review_collect(const Board *start, int player_side,
       board_copy(&after, &b);
       board_apply(&after, &log[i]);
       coach_after_move(&b, side, &log[i], &after, msg, (int)sizeof(msg));
-      if (msg[0] && (strstr(msg, "longer") || strstr(msg, "jump now")))
+      if (msg[0] && (strstr(msg, "longer") || strstr(msg, "jump") ||
+                     strstr(msg, "jumped")))
         add_review(out, &n, max, i, msg);
       else if (log[i].crowned)
         add_review(out, &n, max, i, "You crowned a man.");

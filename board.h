@@ -2,8 +2,8 @@
 #define CHECKERS_BOARD_H
 
 #define BOARD_N 8
-#define MAX_MOVES 64
-#define MAX_PATH 12
+#define MAX_MOVES 80
+#define MAX_PATH 16
 
 enum {
   SIDE_RED = 0,

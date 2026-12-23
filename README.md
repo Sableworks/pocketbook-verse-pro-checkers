@@ -25,6 +25,8 @@ Made by Mateusz Blumensztajn ([Sableworks](https://github.com/Sableworks)).
 - Undo restores the full position; hint is free until you play it
 - **Learn**: 8 lessons, 7 puzzles, and Coach comments in games vs the computer
 - After a game, **Review** steps through key moments
+- Continue restores the move list, so Review still works after a saved game
+- Touch **Back** on Difficulty, scores, statistics, and rules; starting a new game asks before replacing a save
 - Hardware **◄ / ►** cycle pieces in play and step menus; **Home** exits
 
 ## Install on device
@@ -35,7 +37,7 @@ Made by Mateusz Blumensztajn ([Sableworks](https://github.com/Sableworks)).
 4. **Disconnect USB** (with PC Link active, apps often cannot write saves).
 5. Launch **Checkers** from the applications menu.
 
-Saves and scores live in `/mnt/ext1/.checkers_save.ini` and `/mnt/ext1/.checkers_scores.ini`.
+Saves and scores live in `/mnt/ext1/.checkers_save.ini` and `/mnt/ext1/.checkers_scores.ini`. A new game asks before replacing an unfinished save.
 
 ## Rules (short)
 

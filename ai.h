@@ -19,5 +19,6 @@ int ai_score_mult(int diff);  /* score multiplier x1..x4 */
 
 int ai_eval(const Board *b, int side);
 int ai_choose(const Board *b, int side, int diff, int ply, unsigned *rng, Move *out);
+int ai_last_nodes(void);
 
 #endif

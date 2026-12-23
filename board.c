@@ -139,6 +139,7 @@ static void search_jumps(Board *b, int r, int c, int side, int is_king,
     if (!piece_enemy(mid, side)) continue;
     bit = mr * BOARD_N + mc;
     if (used & (1ull << bit)) continue;
+    if (cur->len >= MAX_PATH || cur->captures >= MAX_PATH - 1) continue;
 
     saved_from = b->sq[r][c];
     saved_mid = mid;
